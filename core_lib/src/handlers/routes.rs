@@ -1280,7 +1280,7 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     type="text" 
                     id="wsUrl" 
                     class="input" 
-                    value="http://localhost:3000/ws"
+                    value="ws://localhost:3000/ws"
                     placeholder="WebSocket URL"
                 />
                 <input 
@@ -1350,6 +1350,12 @@ async fn handle_websocket_test() -> impl IntoResponse {
                 </button>
                 <button class="scenario-btn" data-test="job-test" disabled>
                     <i class="fas fa-cogs"></i> Create Background Job
+                </button>
+                <button class="scenario-btn" data-test="bulk-import" disabled>
+                    <i class="fas fa-upload"></i> Test Bulk Import Job
+                </button>
+                <button class="scenario-btn" data-test="auth-test" disabled>
+                    <i class="fas fa-shield-alt"></i> Test Authentication
                 </button>
                 <button class="scenario-btn" data-test="stress-test" disabled>
                     <i class="fas fa-tachometer-alt"></i> Stress Test (100 messages)
@@ -1508,8 +1514,14 @@ async fn handle_websocket_test() -> impl IntoResponse {
                 }
 
                 async connect() {
-                const wsUrl = this.elements.wsUrl.value;
+                let wsUrl = this.elements.wsUrl.value;
                 const token = this.elements.authToken.value;
+                
+                if (wsUrl.startsWith('http://')) {
+                    wsUrl = wsUrl.replace('http://', 'ws://');
+                } else if (wsUrl.startsWith('https://')) {
+                    wsUrl = wsUrl.replace('https://', 'wss://');
+                }
                 
                 let fullUrl = wsUrl;
                 if (token) {
@@ -1660,6 +1672,12 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     case 'stress-test':
                     await this.testStressTest();
                     break;
+                    case 'bulk-import':
+                    await this.testBulkImport();
+                    break;
+                    case 'auth-test':
+                    await this.testAuthentication();
+                    break;
                 }
                 }
 
@@ -1764,8 +1782,14 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        job_type: 'test_job',
-                        payload: { message: 'WebSocket test job', timestamp: Date.now() }
+                        job_type: 'websocket_test',
+                        payload: JSON.stringify({ 
+                            message: 'WebSocket test job', 
+                            timestamp: Date.now(),
+                            test_data: 'background_job_test'
+                        }),
+                        priority: 'normal',
+                        max_retries: 3
                     })
                     });
                     
@@ -1773,7 +1797,8 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     const result = await response.json();
                     this.addMessage(`⚙️ Background job created: ${result.data?.id}`, 'sent');
                     } else {
-                    this.addMessage(`❌ Failed to create job: ${response.status}`, 'error');
+                    const errorText = await response.text();
+                    this.addMessage(`❌ Failed to create job (${response.status}): ${errorText}`, 'error');
                     }
                 } catch (error) {
                     this.addMessage(`❌ Error creating job: ${error.message}`, 'error');
@@ -1794,6 +1819,74 @@ async fn handle_websocket_test() -> impl IntoResponse {
                 }
                 
                 this.addMessage('✅ Stress test completed', 'system');
+                }
+
+                async testBulkImport() {
+                try {
+                    const testData = [
+                    { name: 'Bulk Item 1', description: 'Test bulk import item 1', tags: ['bulk', 'test'] },
+                    { name: 'Bulk Item 2', description: 'Test bulk import item 2', tags: ['bulk', 'test'] },
+                    { name: 'Bulk Item 3', description: 'Test bulk import item 3', tags: ['bulk', 'test'] }
+                    ];
+                    
+                    const response = await fetch('/api/jobs/bulk-import', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        items: testData,
+                        batch_size: 10
+                    })
+                    });
+                    
+                    if (response.ok) {
+                    const result = await response.json();
+                    this.addMessage(`📦 Bulk import job created: ${result.data?.id}`, 'sent');
+                    } else {
+                    const errorText = await response.text();
+                    this.addMessage(`❌ Failed to create bulk import (${response.status}): ${errorText}`, 'error');
+                    }
+                } catch (error) {
+                    this.addMessage(`❌ Error creating bulk import: ${error.message}`, 'error');
+                }
+                }
+
+                async testAuthentication() {
+                try {
+                    const registerResponse = await fetch('/auth/register', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username: `testuser_${Date.now()}`,
+                        email: `test_${Date.now()}@example.com`,
+                        password: 'TestPassword123!'
+                    })
+                    });
+                    
+                    if (registerResponse.ok) {
+                    this.addMessage('👤 Test user registered successfully', 'sent');
+                    } else {
+                    this.addMessage('ℹ️ User registration failed (may already exist)', 'system');
+                    }
+                    
+                    const loginResponse = await fetch('/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username_or_email: 'testuser',
+                        password: 'MyVerySecureP@ssw0rd2025!'
+                    })
+                    });
+                    
+                    if (loginResponse.ok) {
+                    const result = await loginResponse.json();
+                    this.addMessage('🔐 Authentication successful', 'sent');
+                    this.elements.authToken.value = result.access_token;
+                    } else {
+                    this.addMessage(`❌ Authentication failed: ${loginResponse.status}`, 'error');
+                    }
+                } catch (error) {
+                    this.addMessage(`❌ Auth test error: ${error.message}`, 'error');
+                }
                 }
 
                 async getAuthToken() {
@@ -1946,6 +2039,8 @@ async fn handle_websocket_test() -> impl IntoResponse {
             
             tester.addMessage('🚀 Elite WebSocket Testing Suite initialized', 'system');
             tester.addMessage('💡 Connect to start testing WebSocket functionality', 'system');
+            tester.addMessage('🔧 Auto-corrects HTTP URLs to WebSocket protocol', 'system');
+            tester.addMessage('⚡ Enhanced with bulk operations and auth testing', 'system');
             </script>
         </body>
         </html>
@@ -2096,67 +2191,7 @@ async fn handle_dashboard() -> impl IntoResponse {
                 to { transform: translateX(0); opacity: 1; }
             }
             
-            .system-map {
-                background: var(--secondary-bg);
-                border: 1px solid var(--border-color);
-                border-radius: 16px;
-                padding: 24px;
-                margin-bottom: 30px;
-                position: relative;
-                overflow: hidden;
-            }
-            
-            .system-node {
-                position: absolute;
-                width: 60px;
-                height: 60px;
-                border-radius: 50%;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-size: 1.5rem;
-                color: white;
-                cursor: pointer;
-                transition: all 0.3s ease;
-                box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
-            }
-            
-            .system-node:hover {
-                transform: scale(1.1);
-                box-shadow: 0 8px 30px rgba(0, 0, 0, 0.3);
-            }
-            
-            .system-connection {
-                position: absolute;
-                height: 2px;
-                background: linear-gradient(90deg, var(--accent-color), transparent);
-                animation: dataFlow 2s linear infinite;
-            }
-            
-            @keyframes dataFlow {
-                0% { background-position: -100% 0; }
-                100% { background-position: 100% 0; }
-            }
-            
-            .performance-heatmap {
-                display: grid;
-                grid-template-columns: repeat(24, 1fr);
-                gap: 2px;
-                margin: 20px 0;
-            }
-            
-            .heatmap-cell {
-                aspect-ratio: 1;
-                border-radius: 2px;
-                transition: all 0.2s ease;
-                cursor: pointer;
-            }
-            
-            .heatmap-cell:hover {
-                transform: scale(1.2);
-                z-index: 10;
-                position: relative;
-            }
+
             
             .analytics-panel {
                 background: var(--secondary-bg);
@@ -2345,7 +2380,7 @@ async fn handle_dashboard() -> impl IntoResponse {
             
             .charts-row {
                 display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(500px, 1fr));
+                grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
                 gap: 20px;
                 margin-bottom: 30px;
             }
@@ -2386,8 +2421,9 @@ async fn handle_dashboard() -> impl IntoResponse {
                 border: 1px solid #334155;
                 border-radius: 12px;
                 padding: 24px;
-                max-height: 500px;
+                max-height: 400px;
                 overflow-y: auto;
+                min-width: 0;
             }
             
             .endpoint-container::-webkit-scrollbar {
@@ -2508,7 +2544,7 @@ async fn handle_dashboard() -> impl IntoResponse {
                     <h1>🚀 Server Dashboard</h1>
                     <div style="display: flex; gap: 12px; margin-top: 8px;">
                         <div class="status-badge">LIVE</div>
-                        <div class="status-badge" style="background: #3b82f6;" id="connectionStatus">CONNECTED</div>
+                        <div class="status-badge" style="background: #10b981;" id="connectionStatus">CONNECTED</div>
                         <div class="status-badge" style="background: #8b5cf6;" id="lastUpdate">Updated now</div>
                         <button id="alertToggle" style="background: #ef4444; color: white; border: none; border-radius: 20px; padding: 4px 12px; font-size: 0.875rem; cursor: pointer;">
                             <i class="fas fa-bell"></i> <span id="alertCount">0</span>
@@ -2531,17 +2567,9 @@ async fn handle_dashboard() -> impl IntoResponse {
                 </div>
             </div>
             
-            <div class="system-map" id="systemMap">
-                <h3 style="margin-bottom: 20px; color: var(--text-primary);">
-                    <i class="fas fa-network-wired"></i> System Architecture
-                </h3>
-                <div style="position: relative; height: 200px;">
-                </div>
-            </div>
-            
             <div class="analytics-panel">
                 <h3 style="margin-bottom: 20px; color: var(--text-primary);">
-                    <i class="fas fa-brain"></i> AI Insights & Predictions
+                    <i class="fas fa-chart-line"></i> Performance Analytics
                 </h3>
                 <div id="insightsContainer">
                 </div>
@@ -2550,26 +2578,21 @@ async fn handle_dashboard() -> impl IntoResponse {
             <div class="metrics-grid" id="metricsGrid">
             </div>
             
-            <div style="background: var(--secondary-bg); border: 1px solid var(--border-color); border-radius: 16px; padding: 24px; margin-bottom: 30px;">
-                <h3 style="margin-bottom: 20px; color: var(--text-primary);">
-                    <i class="fas fa-fire"></i> 24-Hour Performance Heatmap
-                </h3>
-                <div class="performance-heatmap" id="performanceHeatmap">
+            <div class="charts-row">
+                <div class="live-requests">
+                    <h3 style="margin-bottom: 20px; color: var(--text-primary);">
+                        <i class="fas fa-stream"></i> Live Request Flow
+                    </h3>
+                    <div id="requestFlow" style="position: relative; height: 200px;">
+                    </div>
                 </div>
-                <div style="display: flex; justify-content: space-between; margin-top: 12px; font-size: 0.75rem; color: var(--text-secondary);">
-                    <span>00:00</span>
-                    <span>06:00</span>
-                    <span>12:00</span>
-                    <span>18:00</span>
-                    <span>24:00</span>
-                </div>
-            </div>
-            
-            <div class="live-requests">
-                <h3 style="margin-bottom: 20px; color: var(--text-primary);">
-                    <i class="fas fa-stream"></i> Live Request Flow
-                </h3>
-                <div id="requestFlow" style="position: relative; height: 200px;">
+                
+                <div class="live-requests">
+                    <h3 style="margin-bottom: 20px; color: var(--text-primary);">
+                        <i class="fas fa-bell"></i> Recent Activity
+                    </h3>
+                    <div id="activityFeed" style="height: 200px; overflow-y: auto; font-size: 0.875rem;">
+                    </div>
                 </div>
             </div>
             
@@ -2589,15 +2612,22 @@ async fn handle_dashboard() -> impl IntoResponse {
                 </div>
             </div>
             
-            <div class="endpoint-container">
-                <div class="chart-title">Top Endpoints</div>
-                <div id="endpointsList"></div>
+            <div class="charts-row">
+                <div class="endpoint-container">
+                    <div class="chart-title">Top Endpoints</div>
+                    <div id="endpointsList"></div>
+                </div>
+                
+                <div class="endpoint-container">
+                    <div class="chart-title">Error Endpoints</div>
+                    <div id="errorEndpointsList"></div>
+                </div>
             </div>
             
             <div class="footer">
                 <div class="refresh-indicator">
                     <div class="refresh-dot"></div>
-                    <span>Auto-refreshing every 2 seconds</span>
+                    <span>Auto-refreshing every second</span>
                 </div>
             </div>
         </div>
@@ -2875,8 +2905,46 @@ async fn handle_dashboard() -> impl IntoResponse {
             `).join('') || '<p style="color: var(--text-secondary); font-style: italic;">All systems operating normally. No insights to display.</p>';
         }
         
+        let activityLog = [];
+        
+        function addActivity(message, type = 'info') {
+            const activity = {
+                message,
+                type,
+                timestamp: new Date()
+            };
+            
+            activityLog.unshift(activity);
+            if (activityLog.length > 50) activityLog.pop();
+            
+            updateActivityFeed();
+        }
+        
+        function updateActivityFeed() {
+            const feed = document.getElementById('activityFeed');
+            if (!feed) return;
+            
+            feed.innerHTML = activityLog.slice(0, 20).map(activity => `
+                <div style="padding: 8px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between;">
+                    <span style="color: ${getActivityColor(activity.type)};">${activity.message}</span>
+                    <small style="color: #64748b;">${activity.timestamp.toLocaleTimeString()}</small>
+                </div>
+            `).join('') || '<div style="padding: 20px; text-align: center; color: #64748b;">No recent activity</div>';
+        }
+        
+        function getActivityColor(type) {
+            switch(type) {
+                case 'success': return '#10b981';
+                case 'error': return '#ef4444';
+                case 'warning': return '#f59e0b';
+                default: return '#94a3b8';
+            }
+        }
+        
         function animateRequestFlow() {
             const container = document.getElementById('requestFlow');
+            if (!container) return;
+            
             const request = document.createElement('div');
             request.className = 'request-flow';
             request.style.left = '0px';
@@ -2914,8 +2982,7 @@ async fn handle_dashboard() -> impl IntoResponse {
 
         async function updateDashboard() {
             try {
-                updateConnectionStatus(false);
-                const response = await fetch('/api/metrics');
+                const response = await fetch('/api/metrics?_t=' + Date.now());
                 
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -2934,10 +3001,19 @@ async fn handle_dashboard() -> impl IntoResponse {
                 
                 if (metrics.error_rate > 5 && (!prevMetrics.error_rate || prevMetrics.error_rate <= 5)) {
                     addAlert('error', 'High Error Rate', `Error rate spiked to ${metrics.error_rate.toFixed(1)}%`);
+                    addActivity(`🚨 High error rate detected: ${metrics.error_rate.toFixed(1)}%`, 'error');
                 }
                 
                 if (metrics.average_response_time_ms > 1000 && (!prevMetrics.average_response_time_ms || prevMetrics.average_response_time_ms <= 1000)) {
                     addAlert('warning', 'Slow Response Time', `Response time increased to ${metrics.average_response_time_ms.toFixed(0)}ms`);
+                    addActivity(`⚠️ Slow response time: ${metrics.average_response_time_ms.toFixed(0)}ms`, 'warning');
+                }
+                
+                if (metrics.total_requests > (prevMetrics.total_requests || 0)) {
+                    const newRequests = metrics.total_requests - (prevMetrics.total_requests || 0);
+                    if (newRequests > 0) {
+                        addActivity(`📊 ${newRequests} new request${newRequests > 1 ? 's' : ''} processed`, 'success');
+                    }
                 }
                 
                 document.getElementById('metricsGrid').innerHTML = `
@@ -3038,6 +3114,20 @@ async fn handle_dashboard() -> impl IntoResponse {
                 
                 document.getElementById('endpointsList').innerHTML = endpointsList || '<div class="endpoint-item">No endpoints accessed yet</div>';
                 
+                const errorEndpointsList = (metrics.error_endpoints || [])
+                    .slice(0, 10)
+                    .map(ep => `
+                        <div class="endpoint-item" style="border-left: 3px solid #ef4444;">
+                            <span class="endpoint-name" style="color: #ef4444;">${ep.endpoint}</span>
+                            <div class="endpoint-stats">
+                                <span class="endpoint-count" style="color: #ef4444;">${ep.error_count}</span>
+                                <span class="endpoint-percentage" style="color: #ef4444;">${ep.error_rate.toFixed(1)}%</span>
+                            </div>
+                        </div>
+                    `).join('');
+                
+                document.getElementById('errorEndpointsList').innerHTML = errorEndpointsList || '<div class="endpoint-item">No errors detected</div>';
+                
             } catch (error) {
                 console.error('Failed to update dashboard:', error);
                 updateConnectionStatus(false);
@@ -3106,18 +3196,29 @@ async fn handle_dashboard() -> impl IntoResponse {
             return diff >= 0 ? `+${diff}` : `${diff}`;
         }
         
+        let connectionState = { isConnected: true, lastUpdate: Date.now() };
+        
         function updateConnectionStatus(isConnected) {
             const statusEl = document.getElementById('connectionStatus');
             const lastUpdateEl = document.getElementById('lastUpdate');
             
+            if (connectionState.isConnected !== isConnected) {
+                connectionState.isConnected = isConnected;
+                
+                if (isConnected) {
+                    statusEl.textContent = 'CONNECTED';
+                    statusEl.style.background = '#10b981';
+                } else {
+                    statusEl.textContent = 'DISCONNECTED';
+                    statusEl.style.background = '#ef4444';
+                }
+            }
+            
             if (isConnected) {
-                statusEl.textContent = 'CONNECTED';
-                statusEl.style.background = '#10b981';
-                lastUpdateEl.textContent = 'Updated now';
+                connectionState.lastUpdate = Date.now();
+                lastUpdateEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
                 lastUpdateEl.style.background = '#8b5cf6';
-            } else {
-                statusEl.textContent = 'DISCONNECTED';
-                statusEl.style.background = '#ef4444';
+            } else if (!connectionState.isConnected) {
                 lastUpdateEl.textContent = 'Connection lost';
                 lastUpdateEl.style.background = '#6b7280';
             }
@@ -3171,29 +3272,27 @@ async fn handle_dashboard() -> impl IntoResponse {
         });
         
         initTheme();
-        initSystemMap();
-        initPerformanceHeatmap();
         updateDashboard();
         
         setInterval(animateRequestFlow, 1000);
         
-        let refreshInterval = 2000;
+        let refreshInterval = 1000;
         let errorCount = 0;
         
         const autoRefresh = () => {
             updateDashboard().then(() => {
                 errorCount = 0;
-                refreshInterval = 2000;
+                refreshInterval = 1000;
             }).catch(() => {
                 errorCount++;
-                refreshInterval = Math.min(refreshInterval * 1.5, 30000);
+                refreshInterval = Math.min(refreshInterval * 1.5, 10000);
             });
             
             cleanupChartData();
             setTimeout(autoRefresh, refreshInterval);
         };
         
-        setTimeout(autoRefresh, 2000);
+        setTimeout(autoRefresh, 1000);
 
         const resizeObserver = new ResizeObserver(entries => {
             for (let entry of entries) {
