@@ -1280,7 +1280,7 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     type="text" 
                     id="wsUrl" 
                     class="input" 
-                    value="ws://localhost:3000/ws" 
+                    value="http://localhost:3000/ws"
                     placeholder="WebSocket URL"
                 />
                 <input 
