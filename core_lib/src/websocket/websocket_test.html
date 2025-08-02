@@ -130,7 +130,7 @@
       }
 
       function connect() {
-        const wsUrl = `ws://localhost:3000/ws`;
+        const wsUrl = `http://localhost:3000/ws`;
         addMessage(`Connecting to ${wsUrl}...`);
 
         ws = new WebSocket(wsUrl);
