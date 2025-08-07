@@ -1205,27 +1205,61 @@ async fn handle_websocket_test() -> impl IntoResponse {
                 letter-spacing: 0.05em;
             }
 
+            .test-scenarios-wrapper {
+                max-height: 320px;
+                overflow-y: auto;
+                margin-bottom: 28px;
+                border-radius: 14px;
+                border: 1.5px solid var(--border-color);
+                background: rgba(30, 41, 59, 0.35);
+                box-shadow: 0 4px 16px 0 rgba(30,41,59,0.07);
+                padding: 18px 0 18px 0;
+                transition: max-height 0.2s;
+            }
+
             .test-scenarios {
-                display: grid;
-                gap: 8px;
-                margin-bottom: 20px;
+                display: flex;
+                flex-direction: column;
+                gap: 18px;
+                padding: 0 12px;
+            }
+
+            .test-scenarios-wrapper::-webkit-scrollbar {
+                width: 10px;
+            }
+
+            .test-scenarios-wrapper::-webkit-scrollbar-thumb {
+                background: var(--border-color);
+                border-radius: 6px;
+            }
+
+            .test-scenarios-wrapper::-webkit-scrollbar-track {
+                background: transparent;
             }
 
             .scenario-btn {
-                padding: 10px 16px;
-                background: rgba(30, 41, 59, 0.5);
-                border: 1px solid var(--border-color);
-                border-radius: 8px;
+                padding: 18px 28px;
+                background: rgba(30, 41, 59, 0.65);
+                border: 1.5px solid var(--border-color);
+                border-radius: 12px;
                 color: var(--text-primary);
                 cursor: pointer;
-                transition: all 0.3s ease;
+                transition: all 0.3s cubic-bezier(.4,1.3,.6,1);
                 text-align: left;
-                font-size: 0.875rem;
+                box-shadow: 0 2px 8px 0 rgba(30,41,59,0.04);
+                min-width: 260px;
+                min-height: 48px;
+                display: flex;
+                align-items: center;
+                gap: 14px;
+                letter-spacing: 0.01em;
             }
 
             .scenario-btn:hover {
-                background: rgba(96, 165, 250, 0.1);
+                background: rgba(96, 165, 250, 0.18);
                 border-color: var(--accent-color);
+                box-shadow: 0 4px 16px 0 rgba(96,165,250,0.08);
+                transform: translateY(-2px) scale(1.03);
             }
 
             .scenario-btn:disabled {
@@ -1235,8 +1269,26 @@ async fn handle_websocket_test() -> impl IntoResponse {
 
             @media (max-width: 1200px) {
                 .container {
-                grid-template-columns: 1fr;
-                height: auto;
+                    grid-template-columns: 1fr;
+                    height: auto;
+                }
+                .test-scenarios-wrapper {
+                    max-height: 240px;
+                }
+            }
+
+            @media (max-width: 600px) {
+                .test-scenarios-wrapper {
+                    max-height: 160px;
+                }
+                .test-scenarios {
+                    gap: 12px;
+                    padding: 0 4px;
+                }
+                .scenario-btn {
+                    min-width: 0;
+                    font-size: 0.95rem;
+                    padding: 12px 10px;
                 }
             }
             </style>
@@ -1329,43 +1381,45 @@ async fn handle_websocket_test() -> impl IntoResponse {
                 </div>
                 </div>
 
-                <h3 style="margin-bottom: 16px; color: var(--text-primary);">
-                <i class="fas fa-flask"></i> Test Scenarios
+                <h3 style="margin-bottom: 18px; color: var(--text-primary);">
+                    <i class="fas fa-flask"></i> Test Scenarios
                 </h3>
-                <div class="test-scenarios">
-                <button class="scenario-btn" data-test="ping" disabled>
-                    <i class="fas fa-satellite-dish"></i> Send Ping/Pong Test
-                </button>
-                <button class="scenario-btn" data-test="create-item" disabled>
-                    <i class="fas fa-plus"></i> Create Item (triggers ItemCreated event)
-                </button>
-                <button class="scenario-btn" data-test="update-item" disabled>
-                    <i class="fas fa-edit"></i> Update Item (triggers ItemUpdated event)
-                </button>
-                <button class="scenario-btn" data-test="delete-item" disabled>
-                    <i class="fas fa-trash"></i> Delete Item (triggers ItemDeleted event)
-                </button>
-                <button class="scenario-btn" data-test="metrics" disabled>
-                    <i class="fas fa-chart-line"></i> Request Metrics Update
-                </button>
-                <button class="scenario-btn" data-test="job-test" disabled>
-                    <i class="fas fa-cogs"></i> Create Background Job
-                </button>
-                <button class="scenario-btn" data-test="bulk-import" disabled>
-                    <i class="fas fa-upload"></i> Test Bulk Import Job
-                </button>
-                <button class="scenario-btn" data-test="auth-test" disabled>
-                    <i class="fas fa-shield-alt"></i> Test Authentication
-                </button>
-                <button class="scenario-btn" data-test="stress-test" disabled>
-                    <i class="fas fa-tachometer-alt"></i> Stress Test (100 messages)
-                </button>
-                <button class="scenario-btn" data-test="custom-message" disabled>
-                    <i class="fas fa-code"></i> Send Custom JSON Message
-                </button>
+                <div class="test-scenarios-wrapper">
+                  <div class="test-scenarios">
+                    <button class="scenario-btn" data-test="ping" disabled>
+                        <i class="fas fa-satellite-dish"></i> Send Ping/Pong Test
+                    </button>
+                    <button class="scenario-btn" data-test="create-item" disabled>
+                        <i class="fas fa-plus"></i> Create Item (triggers ItemCreated event)
+                    </button>
+                    <button class="scenario-btn" data-test="update-item" disabled>
+                        <i class="fas fa-edit"></i> Update Item (triggers ItemUpdated event)
+                    </button>
+                    <button class="scenario-btn" data-test="delete-item" disabled>
+                        <i class="fas fa-trash"></i> Delete Item (triggers ItemDeleted event)
+                    </button>
+                    <button class="scenario-btn" data-test="metrics" disabled>
+                        <i class="fas fa-chart-line"></i> Request Metrics Update
+                    </button>
+                    <button class="scenario-btn" data-test="job-test" disabled>
+                        <i class="fas fa-cogs"></i> Create Background Job
+                    </button>
+                    <button class="scenario-btn" data-test="bulk-import" disabled>
+                        <i class="fas fa-upload"></i> Test Bulk Import Job
+                    </button>
+                    <button class="scenario-btn" data-test="auth-test" disabled>
+                        <i class="fas fa-shield-alt"></i> Test Authentication
+                    </button>
+                    <button class="scenario-btn" data-test="stress-test" disabled>
+                        <i class="fas fa-tachometer-alt"></i> Stress Test (100 messages)
+                    </button>
+                    <button class="scenario-btn" data-test="custom-message" disabled>
+                        <i class="fas fa-code"></i> Send Custom JSON Message
+                    </button>
+                  </div>
                 </div>
 
-                <div id="customMessagePanel" style="display: none; margin-top: 16px;">
+                <div id="customMessagePanel" style="display: none; margin-top: 20px;">
                 <textarea 
                     id="customMessage" 
                     class="input" 
@@ -1373,7 +1427,7 @@ async fn handle_websocket_test() -> impl IntoResponse {
                     placeholder='{"type": "Ping"}'
                     style="resize: vertical; font-family: monospace;"
                 ></textarea>
-                <div style="margin-top: 8px;">
+                <div style="margin-top: 12px;">
                     <button id="sendCustomBtn" class="btn btn-primary">
                     <i class="fas fa-paper-plane"></i>
                     Send Custom Message
