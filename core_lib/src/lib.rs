@@ -192,6 +192,8 @@ pub fn create_app(state: AppState) -> Router {
 }
 
 pub fn create_app_with_config(state: AppState, config: AppConfig) -> Router {
+    let fast_health = Router::new().route("/health/fast", axum::routing::get(handlers::health::handle_fast_health));
+    
     let mut router = Router::new().merge(create_routes());
 
     router = router.layer(middleware::cors::cors_layer_from_config(&config.cors));
@@ -232,7 +234,7 @@ pub fn create_app_with_config(state: AppState, config: AppConfig) -> Router {
         middleware::request_validation::security_headers_middleware
     ));
 
-    router.with_state(state)
+    fast_health.merge(router).with_state(state)
 }
 
 async fn metrics_middleware(
