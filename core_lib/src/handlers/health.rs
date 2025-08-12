@@ -13,6 +13,8 @@ use axum::{
 };
 use tracing::{info, warn};
 
+const HEALTH_OK: &str = r#"{"status":"ok"}"#;
+
 pub async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
     info!("GET /health - Running comprehensive health checks");
     
@@ -124,4 +126,12 @@ pub async fn handle_liveness(State(_state): State<AppState>) -> impl IntoRespons
         "status": "alive",
         "timestamp": chrono::Utc::now().timestamp()
     }))))
+}
+
+pub async fn handle_fast_health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        HEALTH_OK,
+    )
 }
