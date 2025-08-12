@@ -2,6 +2,13 @@
 members = ["core_lib", "http_server"]
 resolver = "2"
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [workspace.dependencies]
 tokio = { version = "1.35", features = ["full"] }
 axum = { version = "0.7", features = ["macros", "json", "form", "ws", "multipart"] }
