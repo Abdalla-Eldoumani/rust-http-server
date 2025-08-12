@@ -299,7 +299,12 @@ impl AppConfig {
         let mut builder = Config::builder()
             .add_source(Config::try_from(&AppConfig::default())?);
 
-        if std::path::Path::new("config.toml").exists() {
+        let config_file = std::env::var("CONFIG_FILE")
+            .unwrap_or_else(|_| "config.toml".to_string());
+        
+        if std::path::Path::new(&config_file).exists() {
+            builder = builder.add_source(File::with_name(&config_file));
+        } else if std::path::Path::new("config.toml").exists() {
             builder = builder.add_source(File::with_name("config.toml"));
         }
 
@@ -398,9 +403,9 @@ impl AppConfig {
             ));
         }
 
-        if !["json", "pretty"].contains(&self.logging.format.as_str()) {
+        if !["json", "pretty", "compact"].contains(&self.logging.format.as_str()) {
             return Err(ConfigError::Message(
-                "Logging format must be either 'json' or 'pretty'".to_string(),
+                "Logging format must be one of: 'json', 'pretty', or 'compact'".to_string(),
             ));
         }
 
