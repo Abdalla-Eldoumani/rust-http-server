@@ -222,26 +222,26 @@ fn init_tracing() {
             ).into()
         });
 
-    let fmt_layer = fmt::layer()
-        .with_target(true)
-        .with_thread_ids(true)
-        .with_thread_names(true)
-        .with_file(true)
-        .with_line_number(true);
+        let fmt_layer = fmt::layer()
+            .with_target(true)
+            .with_thread_ids(true)
+            .with_thread_names(true)
+            .with_file(true)
+            .with_line_number(true);
 
-    let is_json = std::env::var("LOG_FORMAT")
-        .map(|v| v.to_lowercase() == "json")
-        .unwrap_or(false);
+        let is_json = std::env::var("LOG_FORMAT")
+            .map(|v| v.to_lowercase() == "json")
+            .unwrap_or(false);
 
-    if is_json {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(fmt_layer.json())
-            .init();
-    } else {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(fmt_layer.pretty())
-            .init();
-    }
+        if is_json {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(fmt_layer.json())
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(fmt_layer.pretty())
+                .init();
+        }
 }
