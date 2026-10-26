@@ -1,519 +1,204 @@
 # API Reference
 
-Complete reference for all HTTP endpoints, request/response formats, and authentication requirements.
+The server listens on `http://127.0.0.1:3000` by default. `GET /` returns the app name, version, whether accounts and the WebSocket are enabled, and a map of the main routes.
 
-## Base URL
-```
-http://localhost:3000
-```
+## Conventions
 
-## Authentication
+### Response bodies
 
-Most endpoints support optional authentication. Protected endpoints require a JWT token in the Authorization header:
+Most item, job, health and metrics routes wrap their result:
 
-```http
-Authorization: Bearer <jwt_token>
-```
-
-### Getting a Token
-```http
-POST /auth/login
-Content-Type: application/json
-
-{
-  "username_or_email": "user@example.com",
-  "password": "your_password"
-}
-```
-
-**Response:**
 ```json
-{
-  "success": true,
-  "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
-  "refresh_token": "refresh_token_here",
-  "expires_in": 86400,
-  "user": {
-    "id": 1,
-    "username": "user",
-    "email": "user@example.com",
-    "role": "User"
-  }
-}
+{"success": true, "data": { ... }, "message": null}
 ```
 
-## Core Endpoints
+The auth, file and cache routes return their object directly, without the wrapper. Each section below says which.
 
-### Server Information
-```http
-GET /
-```
-Returns server information, version, and available endpoints.
+### Errors
 
-### Health Check
-```http
-GET /health
-```
-Returns health status of all system components.
+Errors from every route have the same shape:
 
-**Response:**
 ```json
-{
-  "status": "Healthy",
-  "timestamp": "2025-08-02T18:00:00Z",
-  "components": {
-    "database": "Healthy",
-    "cache": "Healthy",
-    "websocket": "Healthy"
-  }
-}
+{"error": "Item with id 999 not found", "status": 404}
 ```
 
-## Items API
+| Status | When |
+|---|---|
+| 400 | Validation failure, bad JSON, bad path parameter, request rejected by the input security checks |
+| 413 | Body larger than 1 MB |
+| 415 | Body with an unsupported `Content-Type` |
+| 401 | Missing, invalid or expired token on a route that needs one; wrong password |
+| 403 | Token is valid but the user may not do this (for example, deleting another user's file) |
+| 404 | No such item, file, job or health component |
+| 429 | Rate limit reached (when enabled). This body differs: `error`, `message`, `retry_after`, `limit`, `remaining` and `limit_type`, plus `retry-after`, `x-ratelimit-limit` and `x-ratelimit-remaining` headers |
+| 500 | Database, job or internal error. The message is generic; details go to the server log |
 
-### List Items
-```http
-GET /api/v1/items?page=1&page_size=50
-```
+Validation messages embed the failing fields as a JSON string, for example `"Validation failed: {\"name\":[\"Name must be between 1 and 255 characters\"]}"`.
 
-**Query Parameters:**
-- `page` (optional): Page number (default: 1)
-- `page_size` (optional): Items per page (default: 50, max: 100)
-- `include_files` (optional): Include associated files
+### Authentication
 
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "items": [
-      {
-        "id": 1,
-        "name": "Sample Item",
-        "description": "Item description",
-        "tags": ["tag1", "tag2"],
-        "metadata": {},
-        "created_at": "2025-08-02T18:00:00Z",
-        "updated_at": "2025-08-02T18:00:00Z",
-        "created_by": 1
-      }
-    ],
-    "count": 1,
-    "page": 1,
-    "page_size": 50,
-    "source": "database"
-  }
-}
-```
+Send a token as `Authorization: Bearer <access_token>`. Only `/auth/me` and the file routes look at it. Every item, search, export, job, cache, health and metrics route works without a token, and an invalid token on those routes is ignored rather than rejected. See [authentication.md](authentication.md).
 
-### Create Item
-```http
-POST /api/v1/items
-Content-Type: application/json
+### Response cache
 
-{
-  "name": "New Item",
-  "description": "Item description",
-  "tags": ["tag1", "tag2"],
-  "metadata": {"key": "value"}
-}
-```
+`GET` responses for requests without an `Authorization` header are cached in memory for 5 minutes, keyed by path and query string. The `x-cache` header says `HIT` or `MISS`. `/auth/` routes are never cached. Creating, updating or deleting an item clears the cached item and search responses.
 
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "id": 2,
-    "name": "New Item",
-    "description": "Item description",
-    "tags": ["tag1", "tag2"],
-    "metadata": {"key": "value"},
-    "created_at": "2025-08-02T18:00:00Z",
-    "updated_at": "2025-08-02T18:00:00Z",
-    "created_by": 1
-  }
-}
-```
+### Headers on every response
 
-### Get Item
-```http
-GET /api/v1/items/{id}
-```
+`x-request-id` (a new UUID per request), `x-response-time` (milliseconds), `X-API-Version: 1.0` (also on v2 routes), and `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-XSS-Protection` and `Referrer-Policy`.
 
-### Update Item
-```http
-PUT /api/v1/items/{id}
-Content-Type: application/json
+### Request limits
 
-{
-  "name": "Updated Item",
-  "description": "Updated description",
-  "tags": ["new_tag"],
-  "metadata": {"updated": true}
-}
-```
+A request with a body must have a `Content-Type` of `application/json`, `application/x-www-form-urlencoded` or `multipart/form-data`, or it gets `415` (`400` if the header is missing). A `Content-Length` over 1 MB (1,048,576 bytes) gets `413`. This applies to file uploads too.
 
-### Partial Update
-```http
-PATCH /api/v1/items/{id}
-Content-Type: application/json
+## Items
 
-{
-  "description": "Only updating description"
-}
-```
-
-### Delete Item
-```http
-DELETE /api/v1/items/{id}
-```
-
-## Search API
-
-### Basic Search
-```http
-GET /api/items/search?q=search_term
-```
-
-### Advanced Search
-```http
-GET /api/items/search?q=term&tags=tag1,tag2&sort_by=name&sort_order=asc&limit=20&offset=0
-```
-
-**Query Parameters:**
-- `q`: Search text (searches name and description)
-- `tags`: Comma-separated tags to filter by
-- `created_after`: ISO 8601 date filter
-- `created_before`: ISO 8601 date filter
-- `sort_by`: Field to sort by (name, created_at, updated_at, relevance)
-- `sort_order`: Sort direction (asc, desc)
-- `fuzzy`: Enable fuzzy matching (true/false)
-- `limit`: Maximum results (default: 50, max: 100)
-- `offset`: Results offset for pagination
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "items": [
-      {
-        "item": { /* item object */ },
-        "matched_fields": ["name", "description"],
-        "relevance_score": 0.95
-      }
-    ],
-    "total_count": 1,
-    "offset": 0,
-    "limit": 50,
-    "has_more": false,
-    "query": {
-      "text": "search_term",
-      "tags": ["tag1"],
-      "sort_by": "relevance",
-      "fuzzy": false
-    }
-  }
-}
-```
-
-## Export API
-
-### Export Items
-```http
-GET /api/items/export?format=json&limit=1000
-```
-
-**Query Parameters:**
-- `format`: Export format (json, csv, yaml)
-- `limit`: Maximum items to export
-- `tags`: Filter by tags
-
-**Formats:**
-- **JSON**: Returns structured JSON array
-- **CSV**: Returns CSV with headers
-- **YAML**: Returns YAML format
-
-## Authentication API
-
-### Register User
-```http
-POST /auth/register
-Content-Type: application/json
-
-{
-  "username": "newuser",
-  "email": "user@example.com",
-  "password": "SecurePassword123!",
-  "password_confirmation": "SecurePassword123!"
-}
-```
-
-### Login
-```http
-POST /auth/login
-Content-Type: application/json
-
-{
-  "username_or_email": "user@example.com",
-  "password": "SecurePassword123!"
-}
-```
-
-### Refresh Token
-```http
-POST /auth/refresh
-Content-Type: application/json
-
-{
-  "refresh_token": "refresh_token_here"
-}
-```
-
-### Get Current User
-```http
-GET /auth/me
-Authorization: Bearer <token>
-```
-
-### Logout
-```http
-POST /auth/logout
-Authorization: Bearer <token>
-```
-
-## File Management API
-
-### Upload File
-```http
-POST /api/files/upload
-Content-Type: multipart/form-data
-Authorization: Bearer <token>
-
-file: <file_data>
-description: "File description"
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "id": "file_uuid",
-    "filename": "document.pdf",
-    "original_filename": "document.pdf",
-    "content_type": "application/pdf",
-    "size": 1024,
-    "uploaded_by": 1,
-    "created_at": "2025-08-02T18:00:00Z"
-  }
-}
-```
-
-### List Files
-```http
-GET /api/files
-```
-
-### Get File Info
-```http
-GET /api/files/{id}/info
-```
-
-### Serve File
-```http
-GET /api/files/{id}/serve
-```
-
-### Download File
-```http
-GET /api/files/{id}/download
-```
-
-### Delete File
-```http
-DELETE /api/files/{id}
-Authorization: Bearer <token>
-```
-
-### Associate File with Item
-```http
-POST /api/files/{id}/associate
-Content-Type: application/json
-Authorization: Bearer <token>
-
-{
-  "item_id": 1
-}
-```
-
-## Background Jobs API
-
-### Create Job
-```http
-POST /api/jobs
-Content-Type: application/json
-Authorization: Bearer <token>
-
-{
-  "job_type": "BulkExport",
-  "payload": {
-    "format": "json",
-    "limit": 1000
-  },
-  "priority": "normal"
-}
-```
-
-### List Jobs
-```http
-GET /api/jobs?status=pending&limit=20
-```
-
-### Get Job Status
-```http
-GET /api/jobs/{id}/status
-```
-
-### Get Job Details
-```http
-GET /api/jobs/{id}
-```
-
-### Cancel Job
-```http
-DELETE /api/jobs/{id}/cancel
-Authorization: Bearer <token>
-```
-
-### Retry Job
-```http
-POST /api/jobs/{id}/retry
-Authorization: Bearer <token>
-```
-
-## Cache Management API
-
-### Cache Statistics
-```http
-GET /api/cache/stats
-```
-
-### Cache Health
-```http
-GET /api/cache/health
-```
-
-### Clear Cache
-```http
-POST /api/cache/clear
-```
-
-### Invalidate Cache Pattern
-```http
-POST /api/cache/invalidate
-Content-Type: application/json
-
-{
-  "pattern": "items:*"
-}
-```
-
-## Monitoring API
-
-### System Metrics
-```http
-GET /api/metrics
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "data": {
-    "total_requests": 1000,
-    "error_rate": 2.5,
-    "average_response_time_ms": 45,
-    "requests_per_second": 15.2,
-    "uptime_seconds": 86400,
-    "memory_usage_mb": 128,
-    "cpu_usage_percent": 25.5,
-    "requests_by_method": {
-      "GET": 800,
-      "POST": 150,
-      "PUT": 30,
-      "DELETE": 20
-    },
-    "requests_by_endpoint": [
-      {
-        "endpoint": "/api/v1/items",
-        "count": 500,
-        "percentage": 50.0
-      }
-    ],
-    "last_hour_response_times": [
-      {
-        "timestamp": "2025-08-02T17:00:00Z",
-        "duration_ms": 42
-      }
-    ]
-  }
-}
-```
-
-### System Health
-```http
-GET /health/{component}
-```
-
-Components: `database`, `cache`, `websocket`, `jobs`
-
-## Error Responses
-
-All endpoints return consistent error responses:
+An item:
 
 ```json
 {
-  "success": false,
-  "error": "Error message",
-  "details": "Detailed error information",
-  "code": "ERROR_CODE",
-  "timestamp": "2025-08-02T18:00:00Z"
+  "id": 3,
+  "name": "First item",
+  "description": "hello world",
+  "created_at": "2026-10-26T18:43:11.055907853Z",
+  "updated_at": "2026-10-26T18:43:11.055907853Z",
+  "tags": ["a", "b"],
+  "metadata": {"k": "v"}
 }
 ```
 
-**Common HTTP Status Codes:**
-- `200` - Success
-- `201` - Created
-- `204` - No Content
-- `400` - Bad Request
-- `401` - Unauthorized
-- `403` - Forbidden
-- `404` - Not Found
-- `422` - Validation Error
-- `429` - Rate Limited
-- `500` - Internal Server Error
+The same routes exist under `/api/items`, `/api/v1/items` and `/api/v2/items`. A new database starts with two sample items.
 
-## Rate Limiting
+| Method and path | Body or query | Returns |
+|---|---|---|
+| `GET /api/items` | `page` (default 1), `page_size` (1 to 1000, default 50) | Wrapped `{items, count, page, page_size, offset, source}`. `count` is the number of items on this page. `source` is `database` or `memory` |
+| `POST /api/items` | `name` (1 to 255 characters, required), `description`, `tags` (array), `metadata` (object) | `201` with the wrapped item |
+| `GET /api/items/{id}` | | Wrapped item |
+| `PUT /api/items/{id}` | Same fields as create | Wrapped item |
+| `PATCH /api/items/{id}` | Any subset of the fields | Wrapped item |
+| `DELETE /api/items/{id}` | | `204`, no body |
 
-Default limits:
-- **Anonymous users**: 60 requests/minute
-- **Authenticated users**: 100 requests/minute
-- **Admin users**: 200 requests/minute
+`GET /api/items` also accepts `sort_by`, `sort_order`, `tags` and `search`, but only validates them; the list is always newest first. Use search for filtering.
 
-Rate limit headers are included in responses:
-```http
-X-RateLimit-Limit: 60
-X-RateLimit-Remaining: 45
-X-RateLimit-Reset: 1625097600
+Under `/api/v2/items` the list response adds `api_version`, `enhanced_features` and `include_files`, and single-item responses nest the item: `{"api_version": "2.0", "enhanced_features": true, "item": {...}}`.
+
+Item changes are pushed to WebSocket clients (see [websocket.md](websocket.md)).
+
+### Search
+
+`GET /api/items/search` uses an SQLite FTS5 index over name, description and tags.
+
+| Query | Meaning |
+|---|---|
+| `q` | Full-text query, up to 500 characters |
+| `tags` | Comma-separated; items that have any of these tags |
+| `created_after`, `created_before`, `updated_after`, `updated_before` | RFC 3339 timestamps, for example `2026-01-01T00:00:00Z` |
+| `sort_by` | `name`, `created_at` (default), `updated_at` or `relevance` |
+| `sort_order` | `asc` or `desc` (default) |
+| `fuzzy` | `true` or `false` |
+| `min_relevance` | Minimum relevance score |
+| `limit` | Default 50, at most 100 |
+| `offset` | Default 0 |
+
+Returns wrapped `{items, total_count, offset, limit, has_more, query}`, where each entry is `{item, matched_fields, relevance_score}`. The relevance score comes from FTS5 ranking, so lower (more negative) means a better match.
+
+Input that looks like SQL injection (quotes, comment markers and similar) is rejected with `400`.
+
+### Export
+
+`GET /api/items/export?format=json|csv|yaml` returns every item as a file download (`Content-Disposition: attachment; filename="items_export.<ext>"`), not wrapped. JSON is a pretty-printed array; CSV has the columns `id,name,description,tags,created_at,updated_at` with tags joined by `;`. The `tags` and `search` query parameters are validated but do not filter the export.
+
+## Accounts
+
+`POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me` and `GET /auth/users/{id}`. Request and response bodies are in [authentication.md](authentication.md). These routes are not wrapped. They need the database; on the in-memory fallback they return `500`.
+
+## Files
+
+Files are stored under `uploads/` in the working directory. Responses are not wrapped. A file record:
+
+```json
+{
+  "id": "83714989-8495-4f94-9a55-0ea458122207",
+  "filename": "83714989-8495-4f94-9a55-0ea458122207.txt",
+  "original_filename": "note.txt",
+  "content_type": "text/plain",
+  "size": 11,
+  "created_at": "2026-10-26T18:44:09.209937074+00:00",
+  "item_id": null
+}
 ```
 
-## API Versioning
+| Method and path | Notes |
+|---|---|
+| `POST /api/files/upload` | Multipart with a `file` field. Optional `?item_id=` attaches it to an item. Requires a token: without one the insert fails and the response is `500 Database error` |
+| `GET /api/files` | `{files, total, limit, offset}` |
+| `GET /api/files/{id}/info` | The file record |
+| `GET /api/files/{id}/serve` | The file contents with its content type |
+| `GET /api/files/{id}/download` | The contents as an attachment with the original filename |
+| `DELETE /api/files/{id}` | `204`. The uploader or an admin only; `401` without a token, `403` for another user |
+| `POST /api/files/{id}/associate` | Body `{"item_id": 3}`, or `null` to detach. Same ownership rule as delete |
+| `GET /api/files/item/{id}` | Files attached to an item |
 
-The API supports multiple versions:
-- `/api/v1/` - Version 1 (stable)
-- `/api/v2/` - Version 2 (enhanced features)
-- `/api/` - Defaults to v1
+Uploads are limited to 1 MB in practice, because every request body over 1 MB is rejected with `413` before the upload code (which allows 10 MB) runs. They are also limited to a fixed list of types: JPEG, PNG, GIF, WebP and SVG images, PDF, plain text, CSV, JSON, XML, Word, Excel and PowerPoint (OpenXML formats), ZIP, tar and gzip. The first bytes are checked against the declared type. The `[files]` config keys do not change these limits.
 
-Version 2 includes additional metadata and enhanced response formats.
+## Jobs
+
+Jobs are stored in SQLite and run by two workers started at boot. The job types are placeholders: each one waits a fixed time and returns a made-up result. For example, `BulkImport` does not create any items and `BulkExport` reports 100 exported items and a file path that is never written.
+
+| Type | Required payload field | Wait |
+|---|---|---|
+| `BulkImport` | `data` (array) | 100 ms per entry |
+| `BulkExport` | none (`format` optional) | 2 s |
+| `DataMigration` | `migration_type` | 5 s |
+| `FileProcessing` | `file_id` | 3 s |
+| `EmailNotification` | `recipient` | 0.5 s, sends nothing |
+| `ReportGeneration` | `report_type` | 4 s |
+
+A job whose payload is missing its required field is marked `Failed`. Failed jobs are not retried automatically; `POST /api/jobs/{id}/retry` requeues one until `max_retries` is used up.
+
+| Method and path | Notes |
+|---|---|
+| `POST /api/jobs` | Body `{"job_type": "BulkExport", "payload": {...}, "priority": "Normal", "max_retries": 3}`. `priority` is `Low`, `Normal` (default), `High` or `Critical`. Returns `201` with wrapped `{job_id, status, message}` |
+| `POST /api/jobs/bulk-import` | The body becomes the payload of a `High` priority `BulkImport` job |
+| `POST /api/jobs/bulk-export` | The same for `BulkExport` |
+| `GET /api/jobs` | Query `status` (`pending`, `running`, `completed`, `failed`, `cancelled`, `retrying`), `job_type` (snake case, for example `bulk_export`), `limit`, `offset` |
+| `GET /api/jobs/{id}` | Full job including payload, result and timestamps |
+| `GET /api/jobs/{id}/status` | Same record |
+| `GET /api/jobs/stats` | Counts by status and `active_workers` |
+| `DELETE /api/jobs/{id}/cancel` | Cancel a job that is pending or retrying. Running and finished jobs cannot be cancelled |
+| `POST /api/jobs/{id}/retry` | Requeue a failed job while it has retries left |
+| `POST /api/jobs/cleanup` | Delete jobs completed more than 30 days ago; returns `deleted_count` |
+
+Wrapped responses. Job status changes are pushed to WebSocket clients.
+
+## Cache
+
+Not wrapped.
+
+| Method and path | Returns |
+|---|---|
+| `GET /api/cache/stats` | Hits, misses, hit rate, current and maximum size |
+| `GET /api/cache/health` | The same numbers with a `healthy` flag and utilization |
+| `POST /api/cache/clear` | Empties the cache; returns `entries_removed` |
+| `POST /api/cache/invalidate` | Body `{"pattern": "items"}`; removes entries whose key contains the pattern |
+
+## Health and metrics
+
+| Method and path | Returns |
+|---|---|
+| `GET /health/fast` | `{"status":"ok"}`, bypassing all middleware |
+| `GET /health` | Wrapped `{overall_status, components, timestamp, uptime_seconds, version}` |
+| `GET /health/{component}` | One component: `database`, `filesystem`, `memory_store`, `job_queue`, `websocket_manager`, `cache_manager` or `auth_service`. `404` for anything else |
+| `GET /ready`, `GET /live` | Wrapped `{status, timestamp}` |
+| `GET /api/stats` | Wrapped `{total_items, source}` |
+| `GET /api/metrics` | Request counts by method and endpoint, success and failure counts, response times |
+| `GET /api/system/metrics`, `/api/performance/metrics`, `/api/system/alerts`, `/api/health/history` | CPU, memory and request-time figures collected in process |
+
+Metrics are kept in memory and reset when the server restarts. There is no Prometheus endpoint.
+
+## Other routes
+
+- `GET /ws`: WebSocket. See [websocket.md](websocket.md).
+- `GET /dashboard`, `GET /test`, `GET /websocket-test`: HTML pages served from the binary.
+- `POST /api/form`: takes `name`, `email` and `message` as form fields or JSON and stores them as an item tagged `form-submission`.
+- `HEAD /api/head`, `OPTIONS /api/options`: method examples.
