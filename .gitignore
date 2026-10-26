@@ -1,7 +1,6 @@
 /target
 architecture.txt
 command.txt
-/.kiro
 /compatibility_results
 /middleware_results
 /cache_results
