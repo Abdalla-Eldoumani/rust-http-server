@@ -9,7 +9,7 @@ shutdown_timeout_seconds = 10
 
 [database]
 # SQLite database configuration
-url = "sqlite:./data/app.db"
+url = "sqlite:./data/app.db?mode=rwc"
 max_connections = 10000
 min_connections = 1
 connection_timeout_seconds = 30
