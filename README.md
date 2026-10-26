@@ -36,7 +36,7 @@ Each request passes through, in order: security headers, request logging, reques
 | Metrics | `GET /api/stats`, `/api/metrics`, `/api/system/metrics`, `/api/performance/metrics`, `/api/system/alerts`, `/api/health/history` |
 | Other | `GET /ws` (WebSocket), `GET /dashboard`, `/test`, `/websocket-test` (HTML pages), `POST /api/form`, `HEAD /api/head`, `OPTIONS /api/options` |
 
-Register with `username`, `email`, `password` and `password_confirmation`; log in with `username_or_email` and `password`. Passwords are hashed with Argon2. Access tokens last one hour and refresh tokens seven days. The WebSocket pushes item and job events and, while anyone is connected, a metrics snapshot every five seconds.
+Register with `username`, `email`, `password` and `password_confirmation`; log in with `username_or_email` set to the username (email login is not implemented) and `password`. Passwords are hashed with Argon2. Access tokens last one hour and refresh tokens seven days. The WebSocket pushes item and job events and, while anyone is connected, a metrics snapshot every five seconds.
 
 [docs/](docs) has longer notes on the API, authentication, configuration, deployment and WebSocket messages.
 
@@ -61,7 +61,9 @@ There are about 200 tests: unit tests in `core_lib/src` and integration tests in
 ## Limitations
 
 - Item, job and cache endpoints need no token. Roles (`user`, `admin`) are stored and put in tokens, but no route is restricted to admins.
-- File delete and item association check ownership only when a token is sent, so a request without one can delete any file.
+- `GET /auth/users/{id}` returns any user's profile, email included, without a token.
+- The six job types are simulated: a worker waits, then stores a fixed result.
+- Request bodies are capped at 1 MB, so larger uploads fail even though the upload setting says 10 MB.
 - No published benchmarks. The release profile uses fat LTO and one codegen unit, so a release build takes a few minutes.
 
 ## License
