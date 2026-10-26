@@ -71,6 +71,9 @@ async fn main() -> Result<()> {
                         tracing::warn!("Failed to create job queue: {}", e);
                         JobQueue::new(core_lib::jobs::JobRepository::new(db_manager.pool().clone()))
                     });
+                if let Err(e) = job_queue.start_workers(2).await {
+                    tracing::warn!("Failed to start job workers: {}", e);
+                }
                 state = state.with_job_queue(job_queue);
                 info!("Job queue initialized");
                 
