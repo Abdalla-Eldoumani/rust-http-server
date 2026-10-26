@@ -4,5 +4,6 @@ command.txt
 /compatibility_results
 /middleware_results
 /cache_results
-/validation_results/data/
+/validation_results
+/data/
 /uploads/
