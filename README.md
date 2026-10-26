@@ -60,7 +60,6 @@ There are about 200 tests: unit tests in `core_lib/src` and integration tests in
 
 ## Limitations
 
-- Background jobs are accepted and stored but never run: the binary does not start the worker pool, so jobs stay `pending` and `/api/jobs/stats` reports zero workers.
 - Item, job and cache endpoints need no token. Roles (`user`, `admin`) are stored and put in tokens, but no route is restricted to admins.
 - File delete and item association check ownership only when a token is sent, so a request without one can delete any file.
 - No published benchmarks. The release profile uses fat LTO and one codegen unit, so a release build takes a few minutes.
