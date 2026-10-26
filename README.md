@@ -9,12 +9,12 @@ git clone https://github.com/Abdalla-Eldoumani/rust-http-server.git
 cd rust-http-server
 cargo build --release
 mkdir -p data
-APP_DATABASE_URL='sqlite:./data/app.db?mode=rwc' ./target/release/server
+./target/release/server
 ```
 
 The server listens on `127.0.0.1:3000` by default. `cargo run --release --bin server` works too. Logs go to stdout in a readable format; set `LOG_FORMAT=json` for JSON and `RUST_LOG` to change the level.
 
-sqlx does not create a missing database file unless the URL ends in `?mode=rwc`. If the database cannot be opened, the server logs a warning and keeps running on an in-memory store, with accounts, files and jobs turned off. `GET /` reports which parts are enabled.
+The default config creates `data/app.db` on first run; the `data/` folder must exist. If the database cannot be opened, the server logs a warning and keeps running on an in-memory store, with accounts, files and jobs turned off. `GET /` reports which parts are enabled.
 
 ## How it is organised
 
