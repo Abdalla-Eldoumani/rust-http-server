@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Server dashboard</title>
+  <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/dashboard.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Server dashboard</h1>
+    <a href="/websocket-test">WebSocket test page</a>
+  </header>
+  <main>
+    <p class="intro">Every request this server has answered since it started. <span id="status" role="status"></span></p>
+    <div class="actions">
+      <button id="send">Send 25 requests</button>
+      <button id="save" class="second">Save the numbers as JSON</button>
+    </div>
+
+    <section class="panel" aria-label="Totals">
+      <dl class="numbers">
+        <div><dt>Requests</dt><dd id="total">0</dd></div>
+        <div><dt>Failed</dt><dd id="failed">0</dd></div>
+        <div><dt>Median time</dt><dd id="median">0</dd></div>
+        <div><dt>95% faster than</dt><dd id="p95">0</dd></div>
+        <div><dt>Items</dt><dd id="items">0</dd></div>
+        <div><dt>Running for</dt><dd id="uptime">0 s</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel">
+      <h2>Requests in each second of the last minute</h2>
+      <p id="point" class="quiet"></p>
+      <div id="minute" class="chart"></div>
+      <div class="scale"><span>60 seconds ago</span><span>now</span></div>
+    </section>
+
+    <div class="columns">
+      <section class="panel">
+        <h2>By route</h2>
+        <div class="scroll" tabindex="0" role="region" aria-label="Requests by route">
+          <table>
+            <thead><tr><th>Route</th><th class="number">Requests</th><th class="number">Failed</th><th class="number">Average</th></tr></thead>
+            <tbody id="routes"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Latest requests</h2>
+        <div class="scroll" tabindex="0" role="region" aria-label="Latest requests">
+          <table>
+            <thead><tr><th>Time</th><th>Request</th><th class="number">Status</th><th class="number">Took</th></tr></thead>
+            <tbody id="recent"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer>Made by <a href="https://abdallaeldoumani.com">Abdalla Eldoumani</a>. <a href="https://github.com/Abdalla-Eldoumani/rust-http-server">Source</a></footer>
+</body>
+</html>
