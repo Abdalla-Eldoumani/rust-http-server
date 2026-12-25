@@ -1,148 +1,177 @@
-use crate::auth::models::{JwtClaims, User, UserRole};
-use crate::error::AppError;
-use chrono::{Duration, Utc};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use std::env;
+use crate::auth::models::User;
+use crate::error::{AppError, Result};
+use jsonwebtoken::{
+    decode, encode, errors::ErrorKind, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+};
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
 
+const ACCESS_TOKEN_LIFETIME: Duration = Duration::hours(1);
+const REFRESH_TOKEN_LIFETIME: Duration = Duration::days(7);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenType {
+    Access,
+    Refresh,
+}
+
+impl TokenType {
+    pub fn lifetime(self) -> Duration {
+        match self {
+            TokenType::Access => ACCESS_TOKEN_LIFETIME,
+            TokenType::Refresh => REFRESH_TOKEN_LIFETIME,
+        }
+    }
+}
+
+/// The role isn't in here, because a token would keep it after an admin lost it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JwtClaims {
+    pub sub: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub token_type: TokenType,
+    pub session: i64,
+}
+
+#[derive(Clone)]
 pub struct JwtService {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
-    access_token_expiry: Duration,
-    refresh_token_expiry: Duration,
 }
 
 impl JwtService {
-    pub fn new() -> Result<Self, AppError> {
-        let secret = env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "1a9e1a1d8f3e9613a555adea1881bbd1".to_string()); // I'm keeping my jwt-secret here. You would want to keep this in a .env file when dealing with serious environments for security reasons.
-        
+    pub fn new(secret: &str) -> Result<Self> {
         if secret.len() < 32 {
-            return Err(AppError::Authentication(
-                "JWT secret must be at least 32 characters long".to_string(),
+            return Err(AppError::Internal(
+                "JWT_SECRET must be at least 32 characters long".into(),
             ));
         }
-
-        let encoding_key = EncodingKey::from_secret(secret.as_bytes());
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes());
-
         Ok(Self {
-            encoding_key,
-            decoding_key,
-            access_token_expiry: Duration::hours(1),
-            refresh_token_expiry: Duration::days(7),
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())?,
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())?,
         })
     }
 
-    pub fn generate_access_token(&self, user: &User) -> Result<String, AppError> {
-        let now = Utc::now();
-        let exp = (now + self.access_token_expiry).timestamp() as usize;
-        let iat = now.timestamp() as usize;
-
+    pub fn issue(&self, user: &User, token_type: TokenType) -> Result<String> {
+        let now = OffsetDateTime::now_utc();
         let claims = JwtClaims {
             sub: user.id.to_string(),
-            username: user.username.clone(),
-            role: user.role.clone(),
-            exp,
-            iat,
-            token_type: "access".to_string(),
+            iat: now.unix_timestamp(),
+            exp: (now + token_type.lifetime()).unix_timestamp(),
+            token_type,
+            session: user.session,
         };
-
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AppError::Authentication(format!("Failed to generate access token: {}", e)))
+        Ok(encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &self.encoding_key,
+        )?)
     }
 
-    pub fn generate_refresh_token(&self, user: &User) -> Result<String, AppError> {
-        let now = Utc::now();
-        let exp = (now + self.refresh_token_expiry).timestamp() as usize;
-        let iat = now.timestamp() as usize;
-
-        let claims = JwtClaims {
-            sub: user.id.to_string(),
-            username: user.username.clone(),
-            role: user.role.clone(),
-            exp,
-            iat,
-            token_type: "refresh".to_string(),
-        };
-
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AppError::Authentication(format!("Failed to generate refresh token: {}", e)))
-    }
-
-    pub fn validate_token(&self, token: &str) -> Result<JwtClaims, AppError> {
-        let validation = Validation::new(Algorithm::HS256);
-        
-        decode::<JwtClaims>(token, &self.decoding_key, &validation)
-            .map(|data| data.claims)
+    pub fn verify(&self, token: &str, expected: TokenType) -> Result<JwtClaims> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.leeway = 0;
+        let claims = decode::<JwtClaims>(token, &self.decoding_key, &validation)
             .map_err(|e| match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
-                    AppError::Authentication("Token has expired".to_string())
-                }
-                jsonwebtoken::errors::ErrorKind::InvalidToken => {
-                    AppError::Authentication("Invalid token".to_string())
-                }
-                _ => AppError::Authentication(format!("Token validation failed: {}", e)),
-            })
-    }
-
-    pub fn validate_access_token(&self, token: &str) -> Result<JwtClaims, AppError> {
-        let claims = self.validate_token(token)?;
-        
-        if claims.token_type != "access" {
-            return Err(AppError::Authentication(
-                "Invalid token type for access token".to_string(),
-            ));
+                ErrorKind::ExpiredSignature => AppError::Authentication("Token has expired".into()),
+                _ => AppError::Authentication("Invalid token".into()),
+            })?
+            .claims;
+        if claims.token_type != expected {
+            return Err(AppError::Authentication("Invalid token".into()));
         }
-
         Ok(claims)
     }
+}
 
-    pub fn validate_refresh_token(&self, token: &str) -> Result<JwtClaims, AppError> {
-        let claims = self.validate_token(token)?;
-        
-        if claims.token_type != "refresh" {
-            return Err(AppError::Authentication(
-                "Invalid token type for refresh token".to_string(),
-            ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::UserRole;
+    use serde_json::json;
+
+    const SECRET: &str = "a key that is only used by the tests";
+
+    fn user() -> User {
+        User {
+            id: 7,
+            username: "sam".into(),
+            email: "sam@example.com".into(),
+            password_hash: String::new(),
+            role: UserRole::User,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_login: None,
+            is_active: true,
+            session: 1,
         }
-
-        Ok(claims)
     }
 
-    pub fn get_access_token_expiry_seconds(&self) -> i64 {
-        self.access_token_expiry.num_seconds()
+    fn signed(header: Header, exp: i64) -> String {
+        let claims =
+            json!({ "sub": "7", "iat": 0, "exp": exp, "token_type": "access", "session": 1 });
+        encode(
+            &header,
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap()
     }
 
-    pub fn extract_user_role(&self, token: &str) -> Result<UserRole, AppError> {
-        let claims = self.validate_access_token(token)?;
-        claims.role.parse()
-            .map_err(|e| AppError::Authentication(format!("Invalid role in token: {}", e)))
+    #[test]
+    fn a_token_only_works_for_what_it_was_issued_for() {
+        let jwt = JwtService::new(SECRET).unwrap();
+        let access = jwt.issue(&user(), TokenType::Access).unwrap();
+        let refresh = jwt.issue(&user(), TokenType::Refresh).unwrap();
+
+        assert_eq!(jwt.verify(&access, TokenType::Access).unwrap().sub, "7");
+        assert_eq!(jwt.verify(&refresh, TokenType::Refresh).unwrap().sub, "7");
+        assert!(jwt.verify(&refresh, TokenType::Access).is_err());
+        assert!(jwt.verify(&access, TokenType::Refresh).is_err());
     }
 
-    pub fn extract_user_id(&self, token: &str) -> Result<i64, AppError> {
-        let claims = self.validate_access_token(token)?;
-        claims.sub.parse()
-            .map_err(|_| AppError::Authentication("Invalid user ID in token".to_string()))
-    }
-}
+    #[test]
+    fn expired_forged_and_unsigned_tokens_are_refused() {
+        let jwt = JwtService::new(SECRET).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert!(jwt
+            .verify(
+                &signed(Header::new(Algorithm::HS256), now + 60),
+                TokenType::Access
+            )
+            .is_ok());
 
-impl Clone for JwtService {
-    fn clone(&self) -> Self {
-        Self::new().expect("Failed to clone JWT service")
-    }
-}
+        assert!(jwt
+            .verify(
+                &signed(Header::new(Algorithm::HS256), now - 1),
+                TokenType::Access
+            )
+            .is_err());
+        assert!(jwt
+            .verify(
+                &signed(Header::new(Algorithm::HS512), now + 60),
+                TokenType::Access
+            )
+            .is_err());
 
-impl std::fmt::Debug for JwtService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JwtService")
-            .field("access_token_expiry", &self.access_token_expiry)
-            .field("refresh_token_expiry", &self.refresh_token_expiry)
-            .finish_non_exhaustive()
-    }
-}
+        let other = JwtService::new("somebody else's key, also long enough").unwrap();
+        assert!(jwt
+            .verify(
+                &other.issue(&user(), TokenType::Access).unwrap(),
+                TokenType::Access
+            )
+            .is_err());
 
-impl Default for JwtService {
-    fn default() -> Self {
-        Self::new().expect("Failed to create JWT service")
+        // {"alg":"none","typ":"JWT"} with the claims of a good token and no signature.
+        let good = signed(Header::new(Algorithm::HS256), now + 60);
+        let claims = good.split('.').nth(1).unwrap();
+        let unsigned = format!("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.{claims}.");
+        assert!(jwt.verify(&unsigned, TokenType::Access).is_err());
+    }
+
+    #[test]
+    fn a_short_secret_is_refused() {
+        assert!(JwtService::new("secret").is_err());
     }
 }
