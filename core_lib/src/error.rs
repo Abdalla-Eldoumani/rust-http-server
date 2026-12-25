@@ -1,7 +1,12 @@
-//! Application error types and handling
+//! What a request can fail with, and what the caller gets to read about it.
 
 use axum::{
-    http::StatusCode,
+    extract::{
+        multipart::{MultipartError, MultipartRejection},
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+        ws::rejection::WebSocketUpgradeRejection,
+    },
+    http::{header::WWW_AUTHENTICATE, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -12,137 +17,105 @@ pub type Result<T> = std::result::Result<T, AppError>;
 
 #[derive(Error, Debug)]
 pub enum AppError {
-    #[error("Bad request: {0}")]
+    #[error("{0}")]
     BadRequest(String),
 
-    #[error("Not found: {0}")]
-    NotFound(String),
-
-    #[error("Internal server error")]
-    InternalServerError,
-
-    #[error("Unauthorized")]
-    Unauthorized,
-
-    #[error("Authentication error: {0}")]
+    #[error("{0}")]
     Authentication(String),
 
-    #[error("Authorization error: {0}")]
+    #[error("{0}")]
     Authorization(String),
 
-    #[error("Database error: {0}")]
-    Database(String),
+    #[error("{0}")]
+    NotFound(String),
 
-    #[error("WebSocket error: {0}")]
-    WebSocket(String),
+    #[error("{1}")]
+    Rejected(StatusCode, String),
 
-    #[error("Job processing error: {0}")]
-    Job(String),
-
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-
-    #[error("JSON error: {0}")]
-    JsonError(#[from] serde_json::Error),
-
-    #[error("Validation error: {0}")]
-    Validation(String),
-
-    #[error("File validation error: {0}")]
-    FileValidation(String),
-
-    #[error("Security validation error: {0}")]
-    SecurityValidation(String),
-
-    #[error("Cache error: {0}")]
-    Cache(String),
-
-    #[error("Configuration error: {0}")]
-    Configuration(String),
-
-    #[error("Rate limit exceeded: {0}")]
-    RateLimit(String),
-
-    #[error("Middleware error: {0}")]
-    Middleware(String),
-
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    /// The text goes to the log. The caller only hears that something broke.
+    #[error("{0}")]
+    Internal(String),
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
-            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized".to_string()),
-            AppError::Authentication(msg) => (StatusCode::UNAUTHORIZED, msg),
-            AppError::Authorization(msg) => (StatusCode::FORBIDDEN, msg),
-            AppError::InternalServerError => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
-            }
-            AppError::Database(msg) => {
-                tracing::error!("Database error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
-            }
-            AppError::WebSocket(msg) => {
-                tracing::error!("WebSocket error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "WebSocket error".to_string())
-            }
-            AppError::Job(msg) => {
-                tracing::error!("Job processing error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Job processing error".to_string())
-            }
-            AppError::IoError(err) => {
-                tracing::error!("IO error: {:?}", err);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
-            }
-            AppError::JsonError(err) => {
-                tracing::error!("JSON error: {:?}", err);
-                (StatusCode::BAD_REQUEST, "Invalid JSON data".to_string())
-            }
-            AppError::Validation(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::FileValidation(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::SecurityValidation(msg) => {
-                tracing::warn!("Security validation failed: {}", msg);
-                (StatusCode::BAD_REQUEST, "Request failed security validation".to_string())
-            }
-            AppError::Cache(msg) => {
-                tracing::error!("Cache error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Cache error".to_string())
-            }
-            AppError::Configuration(msg) => {
-                tracing::error!("Configuration error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Configuration error".to_string())
-            }
-            AppError::RateLimit(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
-            AppError::Middleware(msg) => {
-                tracing::error!("Middleware error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Middleware error".to_string())
-            }
-            AppError::Other(err) => {
-                tracing::error!("Unexpected error: {:?}", err);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
+        let (status, message) = match self {
+            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            AppError::Authentication(message) => (StatusCode::UNAUTHORIZED, message),
+            AppError::Authorization(message) => (StatusCode::FORBIDDEN, message),
+            AppError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            AppError::Rejected(status, message) => (status, message),
+            AppError::Internal(detail) => {
+                tracing::error!("{detail}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
             }
         };
-
-        let body = Json(json!({
-            "error": error_message,
-            "status": status.as_u16(),
-        }));
-
-        (status, body).into_response()
+        let mut response = (
+            status,
+            Json(json!({ "error": message, "status": status.as_u16() })),
+        )
+            .into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
     }
 }
 
-impl From<sqlx::Error> for AppError {
-    fn from(err: sqlx::Error) -> Self {
-        match err {
-            sqlx::Error::RowNotFound => AppError::NotFound("Resource not found".to_string()),
-            sqlx::Error::Database(db_err) if db_err.is_unique_violation() => {
-                AppError::BadRequest("Resource already exists".to_string())
+macro_rules! internal {
+    ($($error:ty => $what:literal),* $(,)?) => {
+        $(impl From<$error> for AppError {
+            fn from(error: $error) -> Self {
+                AppError::Internal(format!(concat!($what, ": {}"), error))
             }
-            _ => AppError::Database(err.to_string()),
-        }
+        })*
+    };
+}
+
+internal! {
+    sqlx::Error => "database",
+    std::io::Error => "file system",
+    serde_json::Error => "json",
+    argon2::password_hash::Error => "password hash",
+    argon2::password_hash::phc::Error => "stored password hash",
+    jsonwebtoken::errors::Error => "token",
+    tokio::task::JoinError => "task",
+}
+
+/// A body axum couldn't read is the caller's mistake, so its reason goes back as it is.
+fn unreadable(status: StatusCode, reason: String) -> AppError {
+    match status {
+        StatusCode::UNPROCESSABLE_ENTITY => AppError::BadRequest(reason),
+        status if status.is_server_error() => AppError::Internal(reason),
+        status => AppError::Rejected(status, reason),
+    }
+}
+
+macro_rules! refused {
+    ($($rejection:ty),* $(,)?) => {
+        $(impl From<$rejection> for AppError {
+            fn from(rejection: $rejection) -> Self {
+                unreadable(rejection.status(), rejection.body_text())
+            }
+        })*
+    };
+}
+
+refused!(
+    JsonRejection,
+    QueryRejection,
+    MultipartRejection,
+    MultipartError,
+    WebSocketUpgradeRejection
+);
+
+impl From<PathRejection> for AppError {
+    fn from(rejection: PathRejection) -> Self {
+        unreadable(rejection.status(), "That isn't a valid id".to_string())
     }
 }
