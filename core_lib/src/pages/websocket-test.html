@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebSocket test page</title>
+  <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/websocket-test.js"></script>
+</head>
+<body>
+  <header>
+    <h1>WebSocket test page</h1>
+    <a href="/dashboard">Server dashboard</a>
+  </header>
+  <main>
+    <p class="intro">Every change to an item, a file or a job shows up under Messages as soon as the server sends it.</p>
+    <div class="columns">
+      <div>
+        <section class="panel">
+          <h2>Connection</h2>
+          <p id="status" role="status"></p>
+          <div class="actions">
+            <button id="toggle">Disconnect</button>
+            <button id="ping" class="second">Ping</button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Account</h2>
+          <form id="account">
+            <label>Username or email <input id="name" autocomplete="username" required></label>
+            <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+            <div class="actions">
+              <button>Sign in</button>
+              <button id="register" type="button" class="second">Create this account</button>
+            </div>
+            <p class="quiet">A new password needs 8 characters with both cases, a digit and a symbol.</p>
+          </form>
+          <div id="signed-in" hidden>
+            <p id="who"></p>
+            <div class="actions"><button id="sign-out" class="second">Sign out</button></div>
+          </div>
+          <p id="problem" class="bad" role="alert"></p>
+        </section>
+
+        <section class="panel">
+          <h2>Make something happen</h2>
+          <div class="actions">
+            <button id="create-item">Create an item</button>
+            <button id="upload-file">Upload a file</button>
+            <button id="delete-file" class="second">Delete that file</button>
+            <button id="rename-item">Rename that item</button>
+            <button id="delete-item" class="second">Delete that item</button>
+            <button id="start-export">Export all items</button>
+            <button id="save-export" class="second">Save that export</button>
+          </div>
+          <p id="hint" class="quiet"></p>
+        </section>
+      </div>
+
+      <section class="panel">
+        <div class="actions title">
+          <h2 id="messages-title">Messages</h2>
+          <button id="clear" class="second">Clear</button>
+        </div>
+        <ol id="messages" class="log" tabindex="0" aria-labelledby="messages-title"></ol>
+      </section>
+    </div>
+  </main>
+
+  <footer>Made by <a href="https://abdallaeldoumani.com">Abdalla Eldoumani</a>. <a href="https://github.com/Abdalla-Eldoumani/rust-http-server">Source</a></footer>
+</body>
+</html>
