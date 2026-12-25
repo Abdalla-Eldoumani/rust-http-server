@@ -1,80 +1,50 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use time::OffsetDateTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
 pub enum UserRole {
     Admin,
     User,
-    ReadOnly,
 }
 
-impl std::fmt::Display for UserRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            UserRole::Admin => write!(f, "admin"),
-            UserRole::User => write!(f, "user"),
-            UserRole::ReadOnly => write!(f, "readonly"),
-        }
-    }
-}
-
-impl std::str::FromStr for UserRole {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "admin" => Ok(UserRole::Admin),
-            "user" => Ok(UserRole::User),
-            "readonly" => Ok(UserRole::ReadOnly),
-            _ => Err(format!("Invalid user role: {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+/// A row of the users table. It can't be printed or serialized, which keeps the hash out of logs
+/// and responses.
+#[derive(Clone, sqlx::FromRow)]
 pub struct User {
     pub id: i64,
     pub username: String,
     pub email: String,
-    #[serde(skip_serializing)]
     pub password_hash: String,
-    pub role: String,
-    pub created_at: DateTime<Utc>,
-    pub last_login: Option<DateTime<Utc>>,
+    pub role: UserRole,
+    pub created_at: OffsetDateTime,
+    pub last_login: Option<OffsetDateTime>,
     pub is_active: bool,
+    /// Tokens carry this number and stop working when it changes.
+    pub session: i64,
 }
 
-impl User {
-    pub fn get_role(&self) -> Result<UserRole, String> {
-        self.role.parse()
-    }
-
-    pub fn set_role(&mut self, role: UserRole) {
-        self.role = role.to_string();
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct UserResponse {
     pub id: i64,
     pub username: String,
     pub email: String,
     pub role: UserRole,
-    pub created_at: DateTime<Utc>,
-    pub last_login: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_login: Option<OffsetDateTime>,
     pub is_active: bool,
 }
 
 impl From<User> for UserResponse {
     fn from(user: User) -> Self {
-        let role = user.get_role().unwrap_or(UserRole::User);
         Self {
             id: user.id,
             username: user.username,
             email: user.email,
-            role,
+            role: user.role,
             created_at: user.created_at,
             last_login: user.last_login,
             is_active: user.is_active,
@@ -82,42 +52,51 @@ impl From<User> for UserResponse {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CreateUserRequest {
+/// Who a request comes from, once its token has been checked.
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    pub user_id: i64,
+    pub role: UserRole,
+    pub token_expires: OffsetDateTime,
+}
+
+impl AuthUser {
+    pub fn is_admin(&self) -> bool {
+        self.role == UserRole::Admin
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RegisterRequest {
     pub username: String,
     pub email: String,
     pub password: String,
-    pub role: Option<UserRole>,
+    pub password_confirmation: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct LoginRequest {
-    pub username: String,
+    pub username_or_email: String,
     pub password: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Deserialize)]
+pub struct RefreshTokenRequest {
+    pub refresh_token: String,
+}
+
+#[derive(Serialize)]
 pub struct LoginResponse {
     pub access_token: String,
     pub refresh_token: String,
-    pub token_type: String,
+    pub token_type: &'static str,
     pub expires_in: i64,
     pub user: UserResponse,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct RefreshTokenResponse {
     pub access_token: String,
-    pub token_type: String,
+    pub token_type: &'static str,
     pub expires_in: i64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct JwtClaims {
-    pub sub: String,
-    pub username: String,
-    pub role: String,
-    pub exp: usize,
-    pub iat: usize,
-    pub token_type: String,
 }
