@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use core_lib::{auth::UserRepository, database, run_server, AppConfig, AppState};
-use std::io::IsTerminal;
+use std::{future::Future, io::IsTerminal};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -22,10 +22,11 @@ async fn serve(config: AppConfig) -> Result<()> {
     init_tracing();
     let state = AppState::new(&config, &jwt_secret()?).await?;
     let (host, port) = (config.server.host.as_str(), config.server.port);
+    let stop = shutdown_signal()?;
     let listener = TcpListener::bind((host, port))
         .await
         .with_context(|| format!("can't listen on {host}:{port}"))?;
-    run_server(state, &config, listener, shutdown_signal()).await?;
+    run_server(state, &config, listener, stop).await?;
     Ok(())
 }
 
@@ -49,28 +50,26 @@ fn jwt_secret() -> Result<String> {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install the Ctrl+C handler")
-    };
+/// The handlers are in place when this returns, so a signal can't arrive before them.
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => info!("Ctrl+C, stopping"),
+            _ = terminate.recv() => info!("SIGTERM, stopping"),
+        }
+    })
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install the SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => info!("Ctrl+C, stopping"),
-        _ = terminate => info!("SIGTERM, stopping"),
-    }
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("Ctrl+C, stopping");
+    })
 }
 
 fn init_tracing() {
