@@ -1,215 +1,200 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
-use uuid::Uuid;
-use axum::extract::ws::{WebSocket, Message};
-use futures_util::{SinkExt, StreamExt};
-use tracing::{info, warn, error, debug};
-use chrono::{DateTime, Utc};
+use std::time::Duration;
 
-use crate::websocket::messages::{WebSocketMessage, WebSocketEvent};
-use crate::auth::JwtService;
-use crate::error::{AppError, Result};
+use axum::body::Bytes;
+use axum::extract::ws::{close_code, CloseFrame, Message, Utf8Bytes, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, RwLock};
+use tokio::time::{interval_at, sleep, timeout, Instant};
+use tracing::{debug, error};
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::slots::{Slot, Slots};
+use crate::websocket::messages::{Audience, ClientMessage, WebSocketMessage};
+
+const MAX_PER_ADDRESS: usize = 20;
+/// Messages waiting for one client. A client that falls further behind is cut off.
+const QUEUE: usize = 64;
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// Two pings without an answer.
+const MAX_SILENCE: Duration = Duration::from_secs(65);
 
 #[derive(Debug)]
 pub struct WebSocketConnection {
     pub id: Uuid,
-    pub user_id: Option<u64>,
-    pub connected_at: DateTime<Utc>,
-    pub sender: mpsc::UnboundedSender<WebSocketMessage>,
+    pub user: Option<AuthUser>,
+    pub sender: mpsc::Sender<Utf8Bytes>,
 }
 
 impl WebSocketConnection {
-    pub fn new(user_id: Option<u64>, sender: mpsc::UnboundedSender<WebSocketMessage>) -> Self {
+    pub fn new(user: Option<AuthUser>, sender: mpsc::Sender<Utf8Bytes>) -> Self {
         Self {
             id: Uuid::new_v4(),
-            user_id,
-            connected_at: Utc::now(),
+            user,
             sender,
         }
     }
 
-    pub fn send(&self, message: WebSocketMessage) -> Result<()> {
-        self.sender.send(message)
-            .map_err(|_| AppError::WebSocket("Failed to send message to connection".to_string()))?;
-        Ok(())
+    /// False when the client's queue is full or it has gone.
+    fn send(&self, message: Utf8Bytes) -> bool {
+        self.sender.try_send(message).is_ok()
+    }
+
+    fn may_see(&self, audience: Audience) -> bool {
+        match (audience, &self.user) {
+            (Audience::Everyone, _) => true,
+            (_, None) => false,
+            (Audience::Admins, Some(user)) => user.is_admin(),
+            (Audience::OwnerAndAdmins(owner), Some(user)) => {
+                user.is_admin() || user.user_id == owner
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebSocketManager {
     connections: Arc<RwLock<HashMap<Uuid, WebSocketConnection>>>,
-    jwt_service: Option<JwtService>,
+    slots: Slots,
+}
+
+impl Default for WebSocketManager {
+    fn default() -> Self {
+        Self {
+            connections: Arc::default(),
+            slots: Slots::new(MAX_PER_ADDRESS),
+        }
+    }
 }
 
 impl WebSocketManager {
-    pub fn new(jwt_service: Option<JwtService>) -> Self {
-        Self {
-            connections: Arc::new(RwLock::new(HashMap::new())),
-            jwt_service,
-        }
+    pub fn reserve(&self, address: IpAddr) -> Option<Slot> {
+        self.slots.take(address)
     }
 
     pub async fn add_connection(&self, connection: WebSocketConnection) {
-        let connection_id = connection.id;
-        let mut connections = self.connections.write().await;
-        connections.insert(connection_id, connection);
-        info!("WebSocket connection added: {}", connection_id);
+        self.connections
+            .write()
+            .await
+            .insert(connection.id, connection);
     }
 
     pub async fn remove_connection(&self, connection_id: &Uuid) {
-        let mut connections = self.connections.write().await;
-        if connections.remove(connection_id).is_some() {
-            info!("WebSocket connection removed: {}", connection_id);
-        }
+        self.connections.write().await.remove(connection_id);
     }
 
     pub async fn connection_count(&self) -> usize {
-        let connections = self.connections.read().await;
-        connections.len()
+        self.connections.read().await.len()
     }
 
-    pub async fn broadcast(&self, event: WebSocketEvent) {
-        let message = WebSocketMessage::from(event);
-        let connections = self.connections.read().await;
-        let mut failed_connections = Vec::new();
-
-        for (connection_id, connection) in connections.iter() {
-            if let Err(_) = connection.send(message.clone()) {
-                warn!("Failed to send message to connection: {}", connection_id);
-                failed_connections.push(*connection_id);
-            }
-        }
-
-        drop(connections);
-        if !failed_connections.is_empty() {
-            let mut connections = self.connections.write().await;
-            for connection_id in failed_connections {
-                connections.remove(&connection_id);
-                info!("Removed failed connection: {}", connection_id);
-            }
-        }
-    }
-
-    pub async fn broadcast_to_user(&self, user_id: u64, event: WebSocketEvent) {
-        let message = WebSocketMessage::from(event);
-        let connections = self.connections.read().await;
-        let mut failed_connections = Vec::new();
-
-        for (connection_id, connection) in connections.iter() {
-            if connection.user_id == Some(user_id) {
-                if let Err(_) = connection.send(message.clone()) {
-                    warn!("Failed to send message to user {} connection: {}", user_id, connection_id);
-                    failed_connections.push(*connection_id);
-                }
-            }
-        }
-
-        drop(connections);
-        if !failed_connections.is_empty() {
-            let mut connections = self.connections.write().await;
-            for connection_id in failed_connections {
-                connections.remove(&connection_id);
-                info!("Removed failed connection: {}", connection_id);
-            }
-        }
-    }
-
-    pub async fn handle_connection(
-        &self,
-        socket: WebSocket,
-        token: Option<String>,
-    ) -> Result<()> {
-        let user_id = if let (Some(jwt_service), Some(token)) = (&self.jwt_service, token) {
-            match jwt_service.validate_token(&token) {
-                Ok(claims) => {
-                    debug!("WebSocket connection authenticated for user: {}", claims.sub);
-                    Some(claims.sub.parse::<u64>().unwrap_or(0))
-                }
-                Err(e) => {
-                    warn!("WebSocket authentication failed: {}", e);
-                    return Err(AppError::Authentication("Invalid JWT token".to_string()));
-                }
-            }
-        } else {
-            None
+    pub async fn broadcast(&self, message: WebSocketMessage) {
+        let Some(text) = to_text(&message) else {
+            return;
         };
+        let audience = message.audience();
+        self.connections
+            .write()
+            .await
+            .retain(|_, connection| !connection.may_see(audience) || connection.send(text.clone()));
+    }
 
+    /// Taking a connection off the list ends it: its queue closes, and the sending half stops.
+    pub async fn disconnect_user(&self, user_id: i64) {
+        self.connections.write().await.retain(|_, connection| {
+            connection
+                .user
+                .as_ref()
+                .is_none_or(|user| user.user_id != user_id)
+        });
+    }
+
+    pub async fn disconnect_all(&self) {
+        self.connections.write().await.clear();
+    }
+
+    pub async fn handle_connection(&self, socket: WebSocket, user: Option<AuthUser>, _slot: Slot) {
         let (mut sender, mut receiver) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<WebSocketMessage>();
+        let (tx, mut rx) = mpsc::channel(QUEUE);
 
-        let connection = WebSocketConnection::new(user_id, tx);
+        let token_expires = user.as_ref().map(|user| user.token_expires);
+        let connection = WebSocketConnection::new(user, tx);
         let connection_id = connection.id;
-
-        let _ = connection.send(WebSocketMessage::Connected { connection_id });
-
+        if let Some(hello) = to_text(&WebSocketMessage::Connected { connection_id }) {
+            connection.send(hello);
+        }
         self.add_connection(connection).await;
 
-        let _manager_clone = self.clone();
-        let outgoing_task = tokio::spawn(async move {
-            while let Some(message) = rx.recv().await {
-                let json = match message.to_json() {
-                    Ok(json) => json,
-                    Err(e) => {
-                        error!("Failed to serialize WebSocket message: {}", e);
-                        continue;
-                    }
+        let outgoing = async {
+            let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+            loop {
+                let message = tokio::select! {
+                    text = rx.recv() => match text {
+                        Some(text) => Message::Text(text),
+                        None => break,
+                    },
+                    _ = ping.tick() => Message::Ping(Bytes::new()),
                 };
-
-                if sender.send(Message::Text(json)).await.is_err() {
-                    debug!("WebSocket connection closed, stopping outgoing message handler");
-                    break;
+                if sender.send(message).await.is_err() {
+                    return;
                 }
             }
-        });
+            let goodbye = CloseFrame {
+                code: close_code::POLICY,
+                reason: "disconnected by the server".into(),
+            };
+            let _ = sender.send(Message::Close(Some(goodbye))).await;
+        };
 
-        let manager_clone = self.clone();
-        let incoming_task = tokio::spawn(async move {
-            while let Some(msg) = receiver.next().await {
-                match msg {
-                    Ok(Message::Text(text)) => {
-                        debug!("Received WebSocket message: {}", text);
-                        
-                        if let Ok(message) = WebSocketMessage::from_json(&text) {
-                            match message {
-                                WebSocketMessage::Ping => {
-                                    let connections = manager_clone.connections.read().await;
-                                    if let Some(connection) = connections.get(&connection_id) {
-                                        let _ = connection.send(WebSocketMessage::Pong);
-                                    }
-                                }
-                                _ => {
-                                    debug!("Received unhandled WebSocket message type");
-                                }
-                            }
-                        }
+        let incoming = async {
+            while let Ok(Some(Ok(message))) = timeout(MAX_SILENCE, receiver.next()).await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                if let Ok(ClientMessage::Ping) = serde_json::from_str(&text) {
+                    let connections = self.connections.read().await;
+                    if let (Some(connection), Some(pong)) = (
+                        connections.get(&connection_id),
+                        to_text(&WebSocketMessage::Pong),
+                    ) {
+                        connection.send(pong);
                     }
-                    Ok(Message::Binary(_)) => {
-                        debug!("Received binary WebSocket message (not supported)");
-                    }
-                    Ok(Message::Close(_)) => {
-                        debug!("WebSocket connection closed by client");
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("WebSocket error: {}", e);
-                        break;
-                    }
-                    _ => {}
                 }
             }
-        });
+        };
+
+        // Off the list first, so the sending half still gets to say goodbye.
+        let expiry = async {
+            match token_expires {
+                Some(at) => {
+                    sleep(
+                        (at - OffsetDateTime::now_utc())
+                            .try_into()
+                            .unwrap_or_default(),
+                    )
+                    .await
+                }
+                None => std::future::pending().await,
+            }
+            self.remove_connection(&connection_id).await;
+            std::future::pending::<()>().await
+        };
 
         tokio::select! {
-            _ = outgoing_task => {
-                debug!("Outgoing message handler completed");
-            }
-            _ = incoming_task => {
-                debug!("Incoming message handler completed");
-            }
+            _ = outgoing => debug!(%connection_id, "WebSocket closed by the server"),
+            _ = incoming => debug!(%connection_id, "WebSocket closed by the client"),
+            _ = expiry => {}
         }
-
         self.remove_connection(&connection_id).await;
-        Ok(())
     }
+}
+
+fn to_text(message: &WebSocketMessage) -> Option<Utf8Bytes> {
+    serde_json::to_string(message)
+        .inspect_err(|e| error!("WebSocket message: {e}"))
+        .ok()
+        .map(Utf8Bytes::from)
 }
