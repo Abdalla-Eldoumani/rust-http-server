@@ -1,23 +1,10 @@
-use async_trait::async_trait;
-use chrono::Utc;
-use sqlx::{SqlitePool, Row};
+use super::models::{Job, JobCounts, JobListQuery, JobListResponse, JobRequest, JobStatus};
+use crate::error::{AppError, Result};
+use sqlx::{types::Json, SqlitePool};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::error::{AppError, Result};
-use super::models::{Job, JobStatus, JobType, JobPriority, JobListParams, JobListResponse, JobResponse};
-
-#[async_trait]
-pub trait JobRepositoryTrait: Send + Sync {
-    async fn create(&self, job: &Job) -> Result<Job>;
-    async fn get_by_id(&self, id: Uuid) -> Result<Option<Job>>;
-    async fn update(&self, job: &Job) -> Result<Job>;
-    async fn delete(&self, id: Uuid) -> Result<()>;
-    async fn list(&self, params: JobListParams) -> Result<JobListResponse>;
-    async fn get_pending_jobs(&self, limit: u32) -> Result<Vec<Job>>;
-    async fn get_jobs_by_status(&self, status: JobStatus) -> Result<Vec<Job>>;
-    async fn cleanup_old_jobs(&self, days: u32) -> Result<u64>;
-}
-
+/// The table is the queue.
 #[derive(Clone)]
 pub struct JobRepository {
     pool: SqlitePool,
@@ -28,281 +15,150 @@ impl JobRepository {
         Self { pool }
     }
 
-    pub async fn create_table(&self) -> Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                job_type TEXT NOT NULL,
-                status TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                result TEXT,
-                error_message TEXT,
-                created_at TEXT NOT NULL,
-                started_at TEXT,
-                completed_at TEXT,
-                retry_count INTEGER NOT NULL DEFAULT 0,
-                max_retries INTEGER NOT NULL DEFAULT 3,
-                priority TEXT NOT NULL DEFAULT 'normal'
-            )
-            "#,
+    pub async fn create(&self, request: &JobRequest, created_by: i64) -> Result<Job> {
+        sqlx::query_as(
+            "INSERT INTO jobs (id, request, status, created_by, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *",
         )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
-            .execute(&self.pool)
-            .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_type ON jobs(job_type)")
-            .execute(&self.pool)
-            .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at)")
-            .execute(&self.pool)
-            .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority)")
-            .execute(&self.pool)
-            .await?;
-
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl JobRepositoryTrait for JobRepository {
-    async fn create(&self, job: &Job) -> Result<Job> {
-        let job_type_str = serde_json::to_string(&job.job_type)?;
-        let status_str = serde_json::to_string(&job.status)?;
-        let priority_str = serde_json::to_string(&job.priority)?;
-        let payload_str = serde_json::to_string(&job.payload)?;
-        let result_str = job.result.as_ref().map(|r| serde_json::to_string(r)).transpose()?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO jobs (
-                id, job_type, status, payload, result, error_message,
-                created_at, started_at, completed_at, retry_count, max_retries, priority
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(job.id.to_string())
-        .bind(job_type_str.trim_matches('"'))
-        .bind(status_str.trim_matches('"'))
-        .bind(payload_str)
-        .bind(result_str)
-        .bind(&job.error_message)
-        .bind(job.created_at.to_rfc3339())
-        .bind(job.started_at.map(|dt| dt.to_rfc3339()))
-        .bind(job.completed_at.map(|dt| dt.to_rfc3339()))
-        .bind(job.retry_count)
-        .bind(job.max_retries)
-        .bind(priority_str.trim_matches('"'))
-        .execute(&self.pool)
-        .await?;
-
-        Ok(job.clone())
+        .bind(Uuid::new_v4().to_string())
+        .bind(Json(request))
+        .bind(JobStatus::Pending)
+        .bind(created_by)
+        .bind(OffsetDateTime::now_utc())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
     }
 
-    async fn get_by_id(&self, id: Uuid) -> Result<Option<Job>> {
-        let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
+    pub async fn get(&self, id: Uuid) -> Result<Job> {
+        sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(row) = row {
-            let job = self.row_to_job(row)?;
-            Ok(Some(job))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn update(&self, job: &Job) -> Result<Job> {
-        let job_type_str = serde_json::to_string(&job.job_type)?;
-        let status_str = serde_json::to_string(&job.status)?;
-        let priority_str = serde_json::to_string(&job.priority)?;
-        let payload_str = serde_json::to_string(&job.payload)?;
-        let result_str = job.result.as_ref().map(|r| serde_json::to_string(r)).transpose()?;
-
-        sqlx::query(
-            r#"
-            UPDATE jobs SET
-                job_type = ?, status = ?, payload = ?, result = ?, error_message = ?,
-                started_at = ?, completed_at = ?, retry_count = ?, max_retries = ?, priority = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(job_type_str.trim_matches('"'))
-        .bind(status_str.trim_matches('"'))
-        .bind(payload_str)
-        .bind(result_str)
-        .bind(&job.error_message)
-        .bind(job.started_at.map(|dt| dt.to_rfc3339()))
-        .bind(job.completed_at.map(|dt| dt.to_rfc3339()))
-        .bind(job.retry_count)
-        .bind(job.max_retries)
-        .bind(priority_str.trim_matches('"'))
-        .bind(job.id.to_string())
-        .execute(&self.pool)
-        .await?;
-
-        Ok(job.clone())
-    }
-
-    async fn delete(&self, id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM jobs WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-
-        Ok(())
-    }
-
-    async fn list(&self, params: JobListParams) -> Result<JobListResponse> {
-        let mut query = "SELECT * FROM jobs WHERE 1=1".to_string();
-        let mut count_query = "SELECT COUNT(*) FROM jobs WHERE 1=1".to_string();
-        let mut bind_values = Vec::new();
-
-        if let Some(status) = &params.status {
-            let status_str = serde_json::to_string(status)?;
-            query.push_str(" AND status = ?");
-            count_query.push_str(" AND status = ?");
-            bind_values.push(status_str.trim_matches('"').to_string());
-        }
-
-        if let Some(job_type) = &params.job_type {
-            let type_str = serde_json::to_string(job_type)?;
-            query.push_str(" AND job_type = ?");
-            count_query.push_str(" AND job_type = ?");
-            bind_values.push(type_str.trim_matches('"').to_string());
-        }
-
-        let sort_by = params.sort_by.as_deref().unwrap_or("created_at");
-        let sort_order = params.sort_order.as_deref().unwrap_or("desc");
-        query.push_str(&format!(" ORDER BY {} {}", sort_by, sort_order));
-
-        let limit = params.limit.unwrap_or(50);
-        let offset = params.offset.unwrap_or(0);
-        query.push_str(&format!(" LIMIT {} OFFSET {}", limit, offset));
-
-        let mut count_query_builder = sqlx::query(&count_query);
-        for value in &bind_values {
-            count_query_builder = count_query_builder.bind(value);
-        }
-
-        let total: i64 = count_query_builder
-            .fetch_one(&self.pool)
             .await?
-            .get(0);
+            .ok_or_else(|| AppError::NotFound(format!("There's no job {id}")))
+    }
 
-        let mut query_builder = sqlx::query(&query);
-        for value in &bind_values {
-            query_builder = query_builder.bind(value);
-        }
-        
-        let rows = query_builder.fetch_all(&self.pool).await?;
-
-        let jobs: Result<Vec<Job>> = rows.into_iter().map(|row| self.row_to_job(row)).collect();
-        let jobs = jobs?;
-
+    pub async fn list(&self, query: &JobListQuery) -> Result<JobListResponse> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 100);
+        let offset = query.offset.unwrap_or(0);
+        let jobs = sqlx::query_as(
+            "SELECT * FROM jobs WHERE ?1 IS NULL OR status = ?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
+        )
+        .bind(query.status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE ?1 IS NULL OR status = ?1")
+            .bind(query.status)
+            .fetch_one(&self.pool)
+            .await?;
         Ok(JobListResponse {
-            jobs: jobs.into_iter().map(JobResponse::from).collect(),
-            total: total as u64,
+            jobs,
+            total,
             limit,
             offset,
         })
     }
 
-    async fn get_pending_jobs(&self, limit: u32) -> Result<Vec<Job>> {
-        let rows = sqlx::query(
-            "SELECT * FROM jobs WHERE status IN ('pending', 'retrying') ORDER BY priority DESC, created_at ASC LIMIT ?"
+    pub async fn counts(&self) -> Result<JobCounts> {
+        let counts = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE status = 'Pending') AS pending_jobs,
+                    count(*) FILTER (WHERE status = 'Running') AS running_jobs,
+                    count(*) FILTER (WHERE status = 'Completed') AS completed_jobs,
+                    count(*) FILTER (WHERE status = 'Failed') AS failed_jobs,
+                    count(*) FILTER (WHERE status = 'Cancelled') AS cancelled_jobs
+             FROM jobs",
         )
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-
-        let jobs: Result<Vec<Job>> = rows.into_iter().map(|row| self.row_to_job(row)).collect();
-        jobs
+        Ok(counts)
     }
 
-    async fn get_jobs_by_status(&self, status: JobStatus) -> Result<Vec<Job>> {
-        let status_str = serde_json::to_string(&status)?;
-        let rows = sqlx::query("SELECT * FROM jobs WHERE status = ?")
-            .bind(status_str.trim_matches('"'))
-            .fetch_all(&self.pool)
-            .await?;
-
-        let jobs: Result<Vec<Job>> = rows.into_iter().map(|row| self.row_to_job(row)).collect();
-        jobs
-    }
-
-    async fn cleanup_old_jobs(&self, days: u32) -> Result<u64> {
-        let cutoff_date = Utc::now() - chrono::Duration::days(days as i64);
-        let result = sqlx::query(
-            "DELETE FROM jobs WHERE completed_at IS NOT NULL AND completed_at < ?"
+    /// Hands the oldest waiting job to one worker. It's a single statement, so two can't get the same one.
+    pub async fn claim(&self) -> Result<Option<Job>> {
+        let claimed = sqlx::query_as(
+            "UPDATE jobs SET status = 'Running', started_at = coalesce(started_at, ?)
+             WHERE id = (SELECT id FROM jobs WHERE status = 'Pending' ORDER BY rowid LIMIT 1)
+             RETURNING *",
         )
-        .bind(cutoff_date.to_rfc3339())
+        .bind(OffsetDateTime::now_utc())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(claimed)
+    }
+
+    /// False when the job isn't running any more, because somebody cancelled it.
+    pub async fn save_progress(&self, job: &Job) -> Result<bool> {
+        let saved = sqlx::query(
+            "UPDATE jobs SET last_id = ?, items = ?, bytes = ? WHERE id = ? AND status = 'Running'",
+        )
+        .bind(job.last_id)
+        .bind(job.items)
+        .bind(job.bytes)
+        .bind(&job.id)
         .execute(&self.pool)
         .await?;
-
-        Ok(result.rows_affected())
+        Ok(saved.rows_affected() == 1)
     }
-}
 
-impl JobRepository {
-    fn row_to_job(&self, row: sqlx::sqlite::SqliteRow) -> Result<Job> {
-        let id_str: String = row.get("id");
-        let id = Uuid::parse_str(&id_str)
-            .map_err(|e| AppError::Database(format!("Invalid UUID: {}", e)))?;
+    pub async fn complete(&self, job: &Job) -> Result<Option<Job>> {
+        let completed = sqlx::query_as(
+            "UPDATE jobs SET status = 'Completed', items = ?, bytes = ?, completed_at = ?
+             WHERE id = ? AND status = 'Running'
+             RETURNING *",
+        )
+        .bind(job.items)
+        .bind(job.bytes)
+        .bind(OffsetDateTime::now_utc())
+        .bind(&job.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(completed)
+    }
 
-        let job_type_str: String = row.get("job_type");
-        let job_type: JobType = serde_json::from_str(&format!("\"{}\"", job_type_str))?;
+    pub async fn fail(&self, id: &str, error: &str) -> Result<Option<Job>> {
+        let failed = sqlx::query_as(
+            "UPDATE jobs SET status = 'Failed', error_message = ?, completed_at = ?
+             WHERE id = ? AND status = 'Running'
+             RETURNING *",
+        )
+        .bind(error)
+        .bind(OffsetDateTime::now_utc())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(failed)
+    }
 
-        let status_str: String = row.get("status");
-        let status: JobStatus = serde_json::from_str(&format!("\"{}\"", status_str))?;
+    pub async fn cancel(&self, id: Uuid) -> Result<Option<Job>> {
+        let cancelled = sqlx::query_as(
+            "UPDATE jobs SET status = 'Cancelled', completed_at = ?
+             WHERE id = ? AND status IN ('Pending', 'Running')
+             RETURNING *",
+        )
+        .bind(OffsetDateTime::now_utc())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(cancelled)
+    }
 
-        let priority_str: String = row.get("priority");
-        let priority: JobPriority = serde_json::from_str(&format!("\"{}\"", priority_str))?;
+    /// For the start of the server. Nothing is running yet, so whatever says so was cut off.
+    pub async fn requeue_interrupted(&self) -> Result<u64> {
+        let interrupted =
+            sqlx::query("UPDATE jobs SET status = 'Pending' WHERE status = 'Running'")
+                .execute(&self.pool)
+                .await?;
+        Ok(interrupted.rows_affected())
+    }
 
-        let payload_str: String = row.get("payload");
-        let payload: serde_json::Value = serde_json::from_str(&payload_str)?;
-
-        let result: Option<serde_json::Value> = row.get::<Option<String>, _>("result")
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?;
-
-        let created_at_str: String = row.get("created_at");
-        let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
-            .map_err(|e| AppError::Database(format!("Invalid datetime: {}", e)))?
-            .with_timezone(&Utc);
-
-        let started_at = row.get::<Option<String>, _>("started_at")
-            .map(|s| chrono::DateTime::parse_from_rfc3339(&s))
-            .transpose()
-            .map_err(|e| AppError::Database(format!("Invalid started_at datetime: {}", e)))?
-            .map(|dt| dt.with_timezone(&Utc));
-
-        let completed_at = row.get::<Option<String>, _>("completed_at")
-            .map(|s| chrono::DateTime::parse_from_rfc3339(&s))
-            .transpose()
-            .map_err(|e| AppError::Database(format!("Invalid completed_at datetime: {}", e)))?
-            .map(|dt| dt.with_timezone(&Utc));
-
-        Ok(Job {
-            id,
-            job_type,
-            status,
-            payload,
-            result,
-            error_message: row.get("error_message"),
-            created_at,
-            started_at,
-            completed_at,
-            retry_count: row.get("retry_count"),
-            max_retries: row.get("max_retries"),
-            priority,
-        })
+    pub async fn delete_finished_before(&self, date: OffsetDateTime) -> Result<Vec<Job>> {
+        let deleted = sqlx::query_as(
+            "DELETE FROM jobs WHERE julianday(completed_at) < julianday(?) RETURNING *",
+        )
+        .bind(date)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(deleted)
     }
 }
