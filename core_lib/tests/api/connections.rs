@@ -1,5 +1,5 @@
-//! Clients that are slow or greedy on purpose. The clock in these tests is paused and jumps to
-//! whatever is due next, so waiting 30 seconds for the server takes no time.
+//! Clients that are slow or greedy on purpose. They wait out the server's real time limits, which
+//! takes about half a minute.
 
 use axum::{
     body::{Body, Bytes},
@@ -8,14 +8,14 @@ use axum::{
     Router,
 };
 use core_lib::{config::ServerConfig, middleware::timeout::timeout_middleware, server::serve};
-use futures_util::stream;
+use futures_util::{future::join_all, stream};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
-    time::{sleep, Instant},
+    time::{sleep, timeout, Instant},
 };
 
 struct Running {
@@ -83,24 +83,25 @@ async fn ask(client: &mut TcpStream) -> String {
     String::from_utf8_lossy(&answer[..read]).into_owned()
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_client_that_never_finishes_asking_is_cut_off() {
     let server = start(ServerConfig::default()).await;
-    for text in [
+    let texts = [
         "",
         "GET / HT",
         "GET / HTTP/1.1\r\nHost: x\r\n",
         "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
-    ] {
-        let (_, took) = send(server.address, text).await;
+    ];
+    let answers = join_all(texts.map(|text| send(server.address, text))).await;
+    for (text, (_, took)) in texts.iter().zip(answers) {
         assert!(
-            took <= Duration::from_secs(11),
+            took <= Duration::from_secs(15),
             "{text:?} held the connection for {took:?}"
         );
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_client_that_never_finishes_its_body_is_told_to_go() {
     let server = start(ServerConfig::default()).await;
     let half = "POST /length HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nhalf";
@@ -113,7 +114,7 @@ async fn a_client_that_never_finishes_its_body_is_told_to_go() {
     assert!(took <= Duration::from_secs(41), "{took:?}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_client_that_stops_reading_is_cut_off() {
     let server = start(ServerConfig::default()).await;
     let mut client = TcpStream::connect(server.address).await.unwrap();
@@ -121,13 +122,14 @@ async fn a_client_that_stops_reading_is_cut_off() {
         .write_all(b"GET /endless HTTP/1.1\r\nHost: x\r\n\r\n")
         .await
         .unwrap();
-    sleep(Duration::from_secs(60)).await;
-    // Only what was already on its way is left. If the server still held on, this would never end.
-    let mut rest = Vec::new();
-    let _ = client.read_to_end(&mut rest).await;
+    sleep(Duration::from_secs(35)).await;
+    // Only what was already on its way is left. If the server still held on, there'd be no end to it.
+    let mut nowhere = tokio::io::sink();
+    let rest = tokio::io::copy(&mut client, &mut nowhere);
+    assert!(timeout(Duration::from_secs(10), rest).await.is_ok());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn one_address_gets_so_many_connections_and_no_more() {
     let server = start(ServerConfig {
         max_connections_per_address: 2,
@@ -142,12 +144,19 @@ async fn one_address_gets_so_many_connections_and_no_more() {
     assert_eq!(ask(&mut third).await, "");
 
     drop(first);
-    sleep(Duration::from_millis(10)).await;
-    let mut fourth = TcpStream::connect(server.address).await.unwrap();
-    assert!(ask(&mut fourth).await.ends_with("hello"));
+    let next = async {
+        loop {
+            let mut fourth = TcpStream::connect(server.address).await.unwrap();
+            if ask(&mut fourth).await.ends_with("hello") {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    assert!(timeout(Duration::from_secs(10), next).await.is_ok());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_total_applies_to_everyone_and_the_share_not_to_a_proxy() {
     let config = ServerConfig {
         max_connections: 3,
@@ -166,7 +175,7 @@ async fn the_total_applies_to_everyone_and_the_share_not_to_a_proxy() {
     assert_eq!(ask(&mut fourth).await, "");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn too_much_header_is_refused() {
     let server = start(ServerConfig::default()).await;
     let long_header = format!(
@@ -184,7 +193,7 @@ async fn too_much_header_is_refused() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stopping_lets_a_request_finish_and_takes_no_new_ones() {
     let server = start(ServerConfig::default()).await;
     let slow = tokio::spawn(send(
