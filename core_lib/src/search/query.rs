@@ -1,17 +1,22 @@
-use crate::store::Item;
-use chrono::{DateTime, Utc};
+use crate::models::Item;
 use serde::{Deserialize, Serialize};
+use time::{serde::rfc3339, OffsetDateTime};
 
 /// The query string of `GET /api/items/search`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchQuery {
     pub q: Option<String>,
     /// Comma-separated. An item matches when it has any of them.
     pub tags: Option<String>,
-    pub created_after: Option<DateTime<Utc>>,
-    pub created_before: Option<DateTime<Utc>>,
-    pub updated_after: Option<DateTime<Utc>>,
-    pub updated_before: Option<DateTime<Utc>>,
+    #[serde(default, with = "rfc3339::option")]
+    pub created_after: Option<OffsetDateTime>,
+    #[serde(default, with = "rfc3339::option")]
+    pub created_before: Option<OffsetDateTime>,
+    #[serde(default, with = "rfc3339::option")]
+    pub updated_after: Option<OffsetDateTime>,
+    #[serde(default, with = "rfc3339::option")]
+    pub updated_before: Option<OffsetDateTime>,
     pub min_relevance: Option<f64>,
     pub sort_by: Option<SortField>,
     pub sort_order: Option<SortOrder>,
