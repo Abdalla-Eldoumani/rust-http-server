@@ -1,3 +1,3 @@
 pub mod memory;
 
-pub use memory::{CacheManager, CacheEntry, CacheStats};
+pub use memory::{CacheManager, CacheStats, CachedResponse};
