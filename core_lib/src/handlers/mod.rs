@@ -1,7 +1,10 @@
 pub mod auth;
 pub mod cache;
+pub mod download;
 pub mod files;
 pub mod health;
+pub mod items;
 pub mod jobs;
 pub mod metrics;
+pub mod pages;
 pub mod routes;
