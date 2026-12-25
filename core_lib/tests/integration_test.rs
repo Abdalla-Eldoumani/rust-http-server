@@ -3,7 +3,7 @@ use tempfile::NamedTempFile;
 
 #[tokio::test]
 async fn test_database_integration() {
-    let temp_file = NamedTempFile::new().unwrap();
+    let temp_file = std::mem::ManuallyDrop::new(NamedTempFile::new().unwrap());
     let database_url = format!("sqlite:{}", temp_file.path().display());
     
     println!("Testing database integration with: {}", database_url);
