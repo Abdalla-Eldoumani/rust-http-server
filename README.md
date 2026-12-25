@@ -1,71 +1,81 @@
-# Rust HTTP Server
+# Rust HTTP server
 
-A REST API server written in Rust with Axum, Tokio and SQLite (through sqlx). It serves CRUD and search endpoints for a single "items" resource, with user accounts and JWT login, file uploads, a WebSocket event stream, an in-memory response cache, rate limiting, and health and metrics endpoints.
+A web server in Rust for one table of items, with accounts, file uploads, live updates over a WebSocket, and exports that run in the background. It's built on Axum and SQLite. I wrote the parts around them, which are the rate limiter, the response cache, the job queue, the migrations and the code that keeps track of connected clients.
 
-## Build and run
+![The dashboard, with a bar for every second of the last minute and a table of requests by route](docs/dashboard.png)
+
+## Run it
 
 ```bash
 git clone https://github.com/Abdalla-Eldoumani/rust-http-server.git
 cd rust-http-server
-cargo build --release
-mkdir -p data
-./target/release/server
+cargo run --release
 ```
 
-The server listens on `127.0.0.1:3000` by default. `cargo run --release --bin server` works too. Logs go to stdout in a readable format; set `LOG_FORMAT=json` for JSON and `RUST_LOG` to change the level.
+It needs Rust 1.95 or newer, and the first build takes a few minutes. After that, <http://127.0.0.1:3000/dashboard> shows what the server is doing, and <http://127.0.0.1:3000/websocket-test> has a button for each thing it can do. That page can make you an account. Renaming, deleting and exporting need an admin, and only a command on the same machine can make one:
 
-The default config creates `data/app.db` on first run; the `data/` folder must exist. If the database cannot be opened, the server logs a warning and keeps running on an in-memory store, with accounts, files and jobs turned off. `GET /` reports which parts are enabled.
+```bash
+cargo run --release -- make-admin yourname
+```
 
-## How it is organised
+## Kill it halfway
 
-The workspace has two crates. `core_lib` holds everything: configuration, the database layer and migrations (including an FTS5 table for search), handlers, middleware, auth, files, jobs, cache, metrics and WebSocket handling. `http_server` is the `server` binary, which loads the config, opens the database, wires the services into the shared `AppState` and starts Axum.
+An export of the whole table is a job, and a job should survive the server going away. This starts the real program with 100,000 items, kills it while it's writing the file, starts it again and checks that every item is in the file exactly once:
 
-Each request passes through, in order: security headers, request logging, request validation, metrics, rate limiting (when enabled), the response cache, optional JWT parsing, then CORS. `/health/fast` sits outside that stack and returns a fixed `{"status":"ok"}`.
+```bash
+cargo test -p http_server -- --nocapture killed
+```
 
-## Endpoints
+```
+killed after 33500 of 100000 items, and the file has all 100000
+```
 
-| Area | Routes |
-|------|--------|
-| Items | `GET, POST /api/items`; `GET, PUT, PATCH, DELETE /api/items/{id}`; the same under `/api/v1/items` and `/api/v2/items` (v2 has its own list, get, create and update handlers) |
-| Search and export | `GET /api/items/search` (`q`, `tags`, date ranges, `sort_by`, `sort_order`, `fuzzy`, `limit`, `offset`); `GET /api/items/export?format=json\|csv\|yaml` |
-| Accounts | `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`; `GET /auth/me`, `/auth/users/{id}` |
-| Files | `POST /api/files/upload` (multipart); `GET /api/files`, `/api/files/{id}/info`, `/api/files/{id}/serve`, `/api/files/{id}/download`; `DELETE /api/files/{id}`; `POST /api/files/{id}/associate`; `GET /api/files/item/{id}` |
-| Jobs | `POST, GET /api/jobs`; `GET /api/jobs/stats`, `/api/jobs/{id}`, `/api/jobs/{id}/status`; `DELETE /api/jobs/{id}/cancel`; `POST /api/jobs/{id}/retry`, `/api/jobs/cleanup`, `/api/jobs/bulk-import`, `/api/jobs/bulk-export` |
-| Cache | `GET /api/cache/stats`, `/api/cache/health`; `POST /api/cache/clear`, `/api/cache/invalidate` |
-| Health | `GET /health`, `/health/{component}`, `/ready`, `/live`, `/health/fast` |
-| Metrics | `GET /api/stats`, `/api/metrics`, `/api/system/metrics`, `/api/performance/metrics`, `/api/system/alerts`, `/api/health/history` |
-| Other | `GET /ws` (WebSocket), `GET /dashboard`, `/test`, `/websocket-test` (HTML pages), `POST /api/form`, `HEAD /api/head`, `OPTIONS /api/options` |
+After every 500 items the worker makes sure they're on the disk and then saves the length of the file in SQLite. The next start cuts the file back to that length and carries on, so half a line from the crash can't end up in it.
 
-Register with `username`, `email`, `password` and `password_confirmation`; log in with `username_or_email` set to the username (email login is not implemented) and `password`. Passwords are hashed with Argon2. Access tokens last one hour and refresh tokens seven days. The WebSocket pushes item and job events and, while anyone is connected, a metrics snapshot every five seconds.
+## How it works
 
-[docs/](docs) has longer notes on the API, authentication, configuration, deployment and WebSocket messages.
+`core_lib/src/handlers/routes.rs` lists every route in three groups, for anyone, for people who are signed in, and for admins. `create_app` in `core_lib/src/lib.rs` has the layers a request goes through before it gets to one.
 
-## Configuration
+The cache only keeps item reads, because item writes are the only thing that empties it. If an item changes while a read is on its way, that read isn't kept, since it might have the old version.
 
-Settings load in this order, later sources winning: built-in defaults, then `config.toml` in the working directory (or the file named by `CONFIG_FILE`), then environment variables of the form `APP_<SECTION>_<KEY>`. `config-optimized.toml` is a variant with rate limiting off and minimal logging, for load tests.
+Each WebSocket client gets a queue of 64 messages. If it falls further behind than that it's cut off, so one slow client can't fill the server's memory. Items go to everyone, files to their owner and jobs to admins.
 
-The binary applies `server.host`, `server.port`, `database.url`, the `rate_limit`, `cors` and `logging` sections, and `files.upload_dir` and `files.temp_dir` (which it creates). The other keys are read and validated but not used: file limits, cache size, token lifetimes and pool size are fixed in code.
+Search uses SQLite's full-text index. Every word is quoted before it gets there, because SQLite would read the dash in `wi-fi` as a minus.
 
-Because `_` separates both the section and the key, only single-word keys can be set from the environment. `APP_SERVER_PORT=8080` and `APP_DATABASE_URL=...` work; `APP_RATE_LIMIT_ENABLE=false` is ignored.
+## What it protects against
 
-The JWT signing key comes from the `JWT_SECRET` environment variable (at least 32 characters). Without it the server uses a default key written in the source, so set it for anything beyond local use. `auth.jwt_secret` in the config file is only checked for being non-empty.
+The checklist was the [OWASP top ten for APIs](https://api-security.owasp.org/editions/2023/en/0x11-t10/). Each of these has a test that sends the bad request and gets refused.
+
+- Changing or deleting an item, running jobs and reading the machine's numbers take an admin. The server looks the role up on every request, so taking it away works right then.
+- Somebody else's file or account looks like it doesn't exist.
+- An address gets ten tries a minute at signing in, and a wrong name gets the same answer as a wrong password. Signing out ends every token the account has.
+- A body can be 1 MB, headers 16 KB, and a client gets 10 seconds to send its headers and 30 for the rest. One address can hold 100 connections.
+- An upload is stored under a name the server makes up, and its contents have to match its extension. An account gets 100 MB.
+- Values never become part of the SQL, and the pages only ever show them as text.
+- When something breaks here, the answer says so and the log has the reason. The log leaves out query strings, because that's where tokens get pasted.
+
+What it leaves to you:
+
+- It speaks plain HTTP. [docs/deployment.md](docs/deployment.md) puts it behind nginx.
+- Anyone can make an account. There's no email check, so registering also tells you if a name or address is taken.
+- The limits go by address. Someone with a lot of addresses gets a lot of tries.
+- Nothing stops an account from adding items until the disk is full.
+- A stolen token works until it runs out, after an hour, or until its owner signs out.
+
+## What it doesn't do yet
+
+- The export is the only kind of job.
+- An export isn't a snapshot. If an item changes while it runs, the file can have either version.
+- It's one process for one database. The limits, the cache and the metrics live in its memory.
 
 ## Tests
 
 ```bash
-cargo test --workspace --no-fail-fast
+cargo test --workspace
 ```
 
-There are about 200 tests: unit tests in `core_lib/src` and integration tests in `core_lib/tests`. Most pass, but 8 to 10 fail depending on the run, mostly file-storage and concurrent database tests. The shell scripts in `scripts/` (`test_api.sh`, `test_features.sh` and others) call a server already running on `localhost:3000` with curl.
+There are 95 tests. Most of them send requests through the whole server, and the ones for slow clients wait out the real time limits, which takes about half a minute. [CI](.github/workflows/ci.yml) runs them with clippy and `cargo audit`.
 
-## Limitations
+[docs/](docs) has the [API](docs/api-reference.md), [accounts and tokens](docs/authentication.md), the [WebSocket messages](docs/websocket.md), every [setting](docs/configuration.md) and [deployment](docs/deployment.md).
 
-- Item, job and cache endpoints need no token. Roles (`user`, `admin`) are stored and put in tokens, but no route is restricted to admins.
-- `GET /auth/users/{id}` returns any user's profile, email included, without a token.
-- The six job types are simulated: a worker waits, then stores a fixed result.
-- Request bodies are capped at 1 MB, so larger uploads fail even though the upload setting says 10 MB.
-- No published benchmarks. The release profile uses fat LTO and one codegen unit, so a release build takes a few minutes.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
