@@ -3109,9 +3109,9 @@ async fn handle_export_items(
             let mut csv = String::from("id,name,description,tags,created_at,updated_at\n");
             for item in items {
                 csv.push_str(&format!(
-                    "{},{},\"{}\",\"{}\",{},{}\n",
+                    "{},\"{}\",\"{}\",\"{}\",{},{}\n",
                     item.id,
-                    item.name,
+                    item.name.replace("\"", "\"\""),
                     item.description.unwrap_or_default().replace("\"", "\"\""),
                     item.tags.join(";"),
                     item.created_at.to_rfc3339(),
