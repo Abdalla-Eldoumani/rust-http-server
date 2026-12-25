@@ -299,7 +299,8 @@ impl Repository<Item> for ItemRepository {
     }
 
     async fn list(&self, params: ListParams) -> Result<Vec<Item>> {
-        let limit = params.limit.unwrap_or(49);
+        // SQLite reads a negative limit as no limit.
+        let limit = params.limit.unwrap_or(-1);
         let offset = params.offset.unwrap_or(0);
         let sort_by = params.sort_by.as_deref().unwrap_or("created_at");
         let sort_order = params.sort_order.as_ref().unwrap_or(&SortOrder::Desc);
