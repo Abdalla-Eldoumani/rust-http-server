@@ -1,8 +1,9 @@
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqlitePool};
 
-use crate::database::models::DbItem;
 use crate::error::{AppError, Result};
+use crate::models::Item;
 use crate::search::{SearchQuery, SearchResult, SearchResultItem, SortField, SortOrder};
+use crate::validation::check_text;
 
 const MAX_TEXT: usize = 500;
 const MAX_TAGS: usize = 20;
@@ -33,8 +34,13 @@ impl SearchEngine {
             find.push(", coalesce(highlight(items_fts, 1, char(1), '') <> i.description, 0) AS in_description");
         }
         push_matching(&mut find, query, &words);
-        find.push(" ORDER BY ").push(order_by(query, has_text)).push(", i.id");
-        find.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+        find.push(" ORDER BY ")
+            .push(order_by(query, has_text))
+            .push(", i.id");
+        find.push(" LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
 
         let mut count = QueryBuilder::new("SELECT count(*)");
         push_matching(&mut count, query, &words);
@@ -55,25 +61,38 @@ impl SearchEngine {
                     matched_fields.push("description");
                 }
             }
-            let item = <DbItem as sqlx::FromRow<_>>::from_row(row)?.to_api_item();
-            items.push(SearchResultItem { item, matched_fields, relevance_score });
+            let item = Item::from_row(row)?;
+            items.push(SearchResultItem {
+                item,
+                matched_fields,
+                relevance_score,
+            });
         }
 
         let has_more = i64::from(offset) + (items.len() as i64) < total_count;
-        Ok(SearchResult { items, total_count, limit, offset, has_more })
+        Ok(SearchResult {
+            items,
+            total_count,
+            limit,
+            offset,
+            has_more,
+        })
     }
 }
 
 fn check(query: &SearchQuery, has_text: bool) -> Result<()> {
-    if query.q.as_ref().is_some_and(|q| q.len() > MAX_TEXT) {
-        return Err(AppError::BadRequest(format!("q is limited to {MAX_TEXT} characters")));
-    }
+    check_text("q", query.q.as_deref().unwrap_or(""), 0..=MAX_TEXT)?;
     if tags(query).count() > MAX_TAGS {
-        return Err(AppError::BadRequest(format!("At most {MAX_TAGS} tags in one search")));
+        return Err(AppError::BadRequest(format!(
+            "At most {MAX_TAGS} tags in one search"
+        )));
     }
-    let wants_relevance = query.min_relevance.is_some() || query.sort_by == Some(SortField::Relevance);
+    let wants_relevance =
+        query.min_relevance.is_some() || query.sort_by == Some(SortField::Relevance);
     if wants_relevance && !has_text {
-        return Err(AppError::BadRequest("Relevance needs something to search for: add q".into()));
+        return Err(AppError::BadRequest(
+            "Relevance needs something to search for: add q".into(),
+        ));
     }
     Ok(())
 }
@@ -87,10 +106,16 @@ fn match_expression(text: &str) -> String {
 }
 
 fn tags(query: &SearchQuery) -> impl Iterator<Item = &str> {
-    query.tags.as_deref().unwrap_or("").split(',').map(str::trim).filter(|tag| !tag.is_empty())
+    query
+        .tags
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
 }
 
-fn push_matching(sql: &mut QueryBuilder<'_, Sqlite>, query: &SearchQuery, words: &str) {
+fn push_matching(sql: &mut QueryBuilder<Sqlite>, query: &SearchQuery, words: &str) {
     if words.is_empty() {
         sql.push(" FROM items i WHERE 1 = 1");
     } else {
@@ -111,25 +136,34 @@ fn push_matching(sql: &mut QueryBuilder<'_, Sqlite>, query: &SearchQuery, words:
     }
 
     for (column, bound) in [
-        ("i.created_at >= ", query.created_after),
-        ("i.created_at <= ", query.created_before),
-        ("i.updated_at >= ", query.updated_after),
-        ("i.updated_at <= ", query.updated_before),
+        ("i.created_at) >= ", query.created_after),
+        ("i.created_at) <= ", query.created_before),
+        ("i.updated_at) >= ", query.updated_after),
+        ("i.updated_at) <= ", query.updated_before),
     ] {
+        // As text, 12:00+02:00 would sort after 11:00Z.
         if let Some(time) = bound {
-            sql.push(" AND ").push(column).push_bind(time);
+            sql.push(" AND julianday(")
+                .push(column)
+                .push("julianday(")
+                .push_bind(time)
+                .push(")");
         }
     }
 }
 
 fn order_by(query: &SearchQuery, has_text: bool) -> &'static str {
-    let default = if has_text { SortField::Relevance } else { SortField::CreatedAt };
+    let default = if has_text {
+        SortField::Relevance
+    } else {
+        SortField::CreatedAt
+    };
     let ascending = query.sort_order == Some(SortOrder::Asc);
     match (query.sort_by.unwrap_or(default), ascending) {
         (SortField::Name, true) => "i.name COLLATE NOCASE ASC",
         (SortField::Name, false) => "i.name COLLATE NOCASE DESC",
-        (SortField::CreatedAt, true) => "i.created_at ASC",
-        (SortField::CreatedAt, false) => "i.created_at DESC",
+        (SortField::CreatedAt, true) => "i.id ASC",
+        (SortField::CreatedAt, false) => "i.id DESC",
         (SortField::UpdatedAt, true) => "i.updated_at ASC",
         (SortField::UpdatedAt, false) => "i.updated_at DESC",
         (SortField::Relevance, true) => "relevance ASC",
