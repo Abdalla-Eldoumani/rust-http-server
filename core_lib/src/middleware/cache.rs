@@ -128,7 +128,8 @@ pub async fn cache_middleware(
 fn should_cache_request(request: &Request<Body>, config: &CacheMiddlewareConfig) -> bool {
     let path = request.uri().path();
     
-    if path.starts_with("/auth/") {
+    // Only item writes clear this cache, so only item reads go in it.
+    if !["/api/items", "/api/v1/items", "/api/v2/items"].iter().any(|p| path.starts_with(p)) {
         return false;
     }
     
