@@ -28,13 +28,13 @@ pub use files::{FileManager, FileRepository, FileValidator, FileManagerConfig};
 pub use health::{HealthChecker, HealthStatus, HealthCheck, ComponentHealth, SystemHealth};
 pub use jobs::{JobQueue, JobRepository, JobRepositoryTrait, Job, JobRequest, JobResponse, JobStatus, JobType, JobPriority, JobListParams, JobListResponse};
 pub use monitoring::{SystemMonitor, SystemMetrics, ResourceUsage, DiskUsage};
-pub use search::{SearchEngine, SearchQuery, SearchResult, SearchFilters, SearchCache};
+pub use search::{SearchEngine, SearchQuery, SearchResult};
 pub use services::ItemService;
 pub use error::{AppError, Result};
 pub use handlers::routes::create_routes;
 
-pub use middleware::cors::{cors_layer, cors_layer_permissive, cors_layer_from_config};
-pub use middleware::auth::{AuthUser, jwt_auth_middleware, optional_jwt_auth_middleware, require_admin, require_self_or_admin};
+pub use middleware::cors::cors_layer_from_config;
+pub use middleware::auth::{AuthUser, optional_jwt_auth_middleware};
 pub use middleware::cache::cache_middleware;
 pub use store::DataStore;
 pub use metrics::MetricsCollector;
@@ -103,8 +103,7 @@ impl AppState {
     pub fn with_database(db_manager: DatabaseManager, item_repository: ItemRepository) -> Self {
         let store = DataStore::new();
         let item_service = ItemService::with_database(item_repository, store.clone());
-        let search_cache = SearchCache::default();
-        let search_engine = SearchEngine::new(db_manager.pool().clone()).with_cache(search_cache);
+        let search_engine = SearchEngine::new(db_manager.pool().clone());
         
         Self {
             app_name: "Rust HTTP Server".to_string(),
@@ -253,33 +252,6 @@ async fn metrics_middleware(
     let duration = start.elapsed();
     let status = response.status().as_u16();
     state.metrics.record_response(&path, duration.as_millis(), status);
-    
-    Ok(response)
-}
-
-async fn security_headers_middleware(
-    request: Request<Body>,
-    next: Next,
-) -> std::result::Result<Response, std::convert::Infallible> {
-    let path = request.uri().path().to_string();
-    let mut response = next.run(request).await;
-    
-    let headers = response.headers_mut();
-    
-    headers.insert("X-Frame-Options", "DENY".parse().unwrap());
-    headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
-    headers.insert("X-XSS-Protection", "1; mode=block".parse().unwrap());
-    headers.insert("Referrer-Policy", "strict-origin-when-cross-origin".parse().unwrap());
-    headers.insert("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'".parse().unwrap());
-    headers.insert("Strict-Transport-Security", "max-age=31536000; includeSubDomains".parse().unwrap());
-    
-    if path.starts_with("/api/v1/") {
-        headers.insert("X-API-Version", "1.0".parse().unwrap());
-    } else if path.starts_with("/api/v2/") {
-        headers.insert("X-API-Version", "2.0".parse().unwrap());
-    } else if path.starts_with("/api/") {
-        headers.insert("X-API-Version", "1.0".parse().unwrap());
-    }
     
     Ok(response)
 }
