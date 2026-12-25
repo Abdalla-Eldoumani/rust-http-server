@@ -1,10 +1,6 @@
 # Deployment
 
-The server is one binary that keeps its state in an SQLite file and an `uploads/` folder. These notes cover running it on a Linux host behind a reverse proxy. The repository has no Dockerfile or service files; the examples below are starting points to adapt.
-
-## Before you expose it
-
-Read the limitations in the [README](../README.md#limitations) first. In particular, item, job and cache routes accept writes from anyone who can reach the server, the job types are placeholders, and `GET /auth/users/{id}` shows any user's email.
+The server is one program that keeps its state in an SQLite file and two folders. These notes put it on a Linux machine behind nginx, which does the TLS.
 
 ## Build
 
@@ -12,75 +8,53 @@ Read the limitations in the [README](../README.md#limitations) first. In particu
 cargo build --release
 ```
 
-The release profile uses fat LTO and one codegen unit, so this takes a few minutes. The result is `target/release/server`, already stripped.
-
-## Files and the working directory
-
-Relative paths resolve against the working directory, so run the server from a directory you control:
-
-| Path | What |
-|---|---|
-| `config.toml` | Loaded if present (or the file named by `CONFIG_FILE`) |
-| the database file | From `database.url`, plus SQLite's `-wal` and `-shm` files next to it |
-| `uploads/` | Uploaded files, always at this relative path |
-| `temp/` | Created at startup, otherwise unused |
-
-## Settings to change
-
-| Setting | Why |
-|---|---|
-| `JWT_SECRET` | The default key is in the source. Use at least 32 random characters: `openssl rand -hex 32` |
-| `APP_DATABASE_URL` | An absolute path with `?mode=rwc`, for example `sqlite:/var/lib/rust-http-server/app.db?mode=rwc`, so a missing file is created instead of the server falling back to memory |
-| `APP_SERVER_HOST` | Keep `127.0.0.1` behind a proxy on the same host; use `0.0.0.0` only if the port is firewalled |
-| `[cors] allowed_origins` | Your real front-end origins, in a config file |
-| `LOG_FORMAT=json` | One JSON object per line, for log collectors |
-
-Only a few keys can be set through `APP_` variables; see [configuration.md](configuration.md) for the full list and for which config keys have no effect.
+The result is `target/release/server`. It has everything in it, the pages too.
 
 ## systemd
 
 ```ini
 # /etc/systemd/system/rust-http-server.service
 [Unit]
-Description=Rust HTTP Server
+Description=Rust HTTP server
 After=network.target
 
 [Service]
 User=rusthttp
 WorkingDirectory=/var/lib/rust-http-server
+EnvironmentFile=/etc/rust-http-server.env
 ExecStart=/usr/local/bin/rust-http-server
-EnvironmentFile=/etc/rust-http-server/env
 Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rust-http-server
 
 [Install]
 WantedBy=multi-user.target
 ```
 
 ```bash
-# /etc/rust-http-server/env  (chmod 600)
-JWT_SECRET=<64 hex characters>
-APP_DATABASE_URL=sqlite:/var/lib/rust-http-server/app.db?mode=rwc
+sudo useradd --system rusthttp
+sudo install -d -o rusthttp -m 700 /var/lib/rust-http-server
+sudo install target/release/server /usr/local/bin/rust-http-server
+sudo install -m 600 /dev/null /etc/rust-http-server.env
+sudo tee /etc/rust-http-server.env > /dev/null <<EOF
+JWT_SECRET=$(openssl rand -hex 32)
 LOG_FORMAT=json
-RUST_LOG=info
+APP_SERVER_TRUSTED_PROXIES='["127.0.0.1"]'
+EOF
+sudo systemctl enable --now rust-http-server
 ```
 
-Set up and start it:
+The first admin is made on the machine, after signing up through the API or the test page:
 
 ```bash
-sudo useradd --system --home /var/lib/rust-http-server rusthttp
-sudo mkdir -p /var/lib/rust-http-server
-sudo chown rusthttp: /var/lib/rust-http-server
-sudo cp target/release/server /usr/local/bin/rust-http-server
-sudo systemctl daemon-reload
-sudo systemctl enable --now rust-http-server
-journalctl -u rust-http-server -f
+cd /var/lib/rust-http-server && sudo -u rusthttp rust-http-server make-admin sam
 ```
 
-The server stops cleanly on `SIGTERM` and Ctrl+C.
+`systemctl stop` lets requests finish for up to 10 seconds. An export job that is cut off carries on at the next start.
 
-## Reverse proxy
-
-The server speaks plain HTTP. Put TLS in a proxy such as nginx, and forward the WebSocket upgrade for `/ws`:
+## nginx
 
 ```nginx
 server {
@@ -88,41 +62,37 @@ server {
     server_name api.example.com;
     # ssl_certificate and ssl_certificate_key here
 
-    client_max_body_size 1m;  # the server rejects bodies over 1 MB anyway
+    client_max_body_size 1m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
 
     location / {
         proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
     location /ws {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_read_timeout 1h;
+        proxy_read_timeout 2m;
     }
 }
 ```
 
-Behind a proxy, rate limiting keys on the proxy's address: the server uses the TCP peer address and ignores `X-Forwarded-For`, so every client shares one limit. Raise `requests_per_minute`, or turn the limiter off and limit in the proxy instead.
+The limits count by address, so the server has to know who is behind the proxy. `trusted_proxies` tells it to believe the `X-Forwarded-For` that nginx adds. Without it everybody shares one limit, and with a proxy in the list that doesn't set the header they do too. Never list an address that isn't your proxy, because whoever is there can pretend to be anyone.
 
-## Health checks
-
-| Route | Use |
-|---|---|
-| `GET /health/fast` | Liveness. Fixed response, skips all middleware |
-| `GET /live` | Always reports alive |
-| `GET /ready` | `503` if the database or item store does not answer |
-| `GET /health` | Status of the database, filesystem, job queue and other components |
+The server itself speaks plain HTTP/1.1. Keep it on `127.0.0.1`, or behind a firewall.
 
 ## Backups
 
-Back up the database with SQLite's online backup, which is safe while the server runs, and copy `uploads/` alongside it:
-
 ```bash
-sqlite3 /var/lib/rust-http-server/app.db ".backup '/backups/app-$(date +%F).db'"
-tar -czf /backups/uploads-$(date +%F).tar.gz -C /var/lib/rust-http-server uploads
+cd /var/lib/rust-http-server
+sudo -u rusthttp sqlite3 data/app.db ".backup '/var/lib/rust-http-server/app-$(date +%F).db'"
 ```
 
-Copying the `.db` file alone while the server runs can miss data still in the `-wal` file.
+Copying the `.db` file by itself while the server runs can miss what is still in the `-wal` file beside it. `uploads/` needs a copy too. `exports/` can always be made again.
