@@ -156,7 +156,7 @@ mod tests {
     use crate::database::{get_database_pool, run_migrations};
 
     async fn setup_test_db() -> ItemRepository {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = std::mem::ManuallyDrop::new(NamedTempFile::new().unwrap());
         let database_url = format!("sqlite:{}", temp_file.path().display());
         
         let pool = get_database_pool(&database_url).await.unwrap();
