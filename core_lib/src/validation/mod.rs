@@ -3,7 +3,6 @@
 pub mod rules;
 pub mod validators;
 pub mod middleware;
-pub mod macros;
 pub mod security;
 
 pub use rules::*;
