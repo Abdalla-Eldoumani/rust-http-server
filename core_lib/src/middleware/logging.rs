@@ -1,138 +1,141 @@
-//! Request logging middleware configuration
-
-use crate::config::LoggingConfig;
-use crate::middleware::auth::AuthUser;
+use crate::AppState;
 use axum::{
-    body::Body,
-    http::Request,
+    extract::{ConnectInfo, MatchedPath, Request, State},
+    http::{HeaderName, HeaderValue},
     middleware::Next,
     response::Response,
 };
-
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
-use tracing::{info, warn, error, info_span, Instrument};
+use tracing::{error, info, info_span, Instrument};
 use uuid::Uuid;
 
-pub fn log_request_with_config(
-    config: LoggingConfig,
-) -> impl Fn(Request<Body>, Next) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, std::convert::Infallible>> + Send>> + Clone {
-    move |mut req: Request<Body>, next: Next| {
-        let config = config.clone();
-        Box::pin(async move {
-            let method = req.method().clone();
-            let uri = req.uri().clone();
-            let version = req.version();
-            let user_agent = req.headers()
-                .get("user-agent")
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("unknown")
-                .to_string();
-            
-            let request_id = if config.include_request_id {
-                let id = Uuid::new_v4().to_string();
-                req.headers_mut().insert(
-                    "x-request-id",
-                    id.parse().unwrap(),
-                );
-                Some(id)
-            } else {
-                None
-            };
-            
-            let user_info = if config.include_user_info {
-                req.extensions().get::<AuthUser>().map(|user| {
-                    (user.user_id, user.username.clone(), user.role.clone())
-                })
-            } else {
-                None
-            };
-            
-            let mut span_fields = vec![
-                ("method", method.to_string()),
-                ("uri", uri.to_string()),
-                ("version", format!("{:?}", version)),
-                ("user_agent", user_agent.clone()),
-            ];
-            
-            if let Some(ref req_id) = request_id {
-                span_fields.push(("request_id", req_id.clone()));
-            }
-            
-            if let Some((user_id, username, role)) = &user_info {
-                span_fields.push(("user_id", user_id.to_string()));
-                span_fields.push(("username", username.clone()));
-                span_fields.push(("user_role", format!("{:?}", role)));
-            }
-            
-            let span = info_span!(
-                "http_request",
-                method = %method,
-                uri = %uri,
-                version = ?version,
-                user_agent = %user_agent,
-                request_id = request_id.as_deref().unwrap_or(""),
-                user_id = user_info.as_ref().map(|(id, _, _)| id.to_string()).unwrap_or_default(),
-                username = user_info.as_ref().map(|(_, name, _)| name.clone()).unwrap_or_default(),
-                user_role = user_info.as_ref().map(|(_, _, role)| format!("{:?}", role)).unwrap_or_default(),
-            );
-            
-            let start = Instant::now();
-            
-            let mut response = next.run(req).instrument(span.clone()).await;
-            
-            let latency = start.elapsed();
-            let status = response.status();
-            
-            if let Some(req_id) = request_id {
-                response.headers_mut().insert(
-                    "x-request-id",
-                    req_id.parse().unwrap(),
-                );
-            }
-            
-            if config.include_timing {
-                response.headers_mut().insert(
-                    "x-response-time",
-                    format!("{}ms", latency.as_millis()).parse().unwrap(),
-                );
-            }
-            
-            span.in_scope(|| {
-                let _base_fields = [
-                    ("status", status.as_u16().to_string()),
-                    ("latency_ms", latency.as_millis().to_string()),
-                ];
-                
-                if status.is_success() {
-                    info!(
-                        status = status.as_u16(),
-                        latency_ms = latency.as_millis(),
-                        "request completed successfully"
-                    );
-                } else if status.is_client_error() {
-                    warn!(
-                        status = status.as_u16(),
-                        latency_ms = latency.as_millis(),
-                        "client error"
-                    );
-                } else if status.is_server_error() {
-                    error!(
-                        status = status.as_u16(),
-                        latency_ms = latency.as_millis(),
-                        "server error"
-                    );
-                }
-            });
-            
-            Ok(response)
-        })
+const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const X_RESPONSE_TIME: HeaderName = HeaderName::from_static("x-response-time");
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClientAddress(pub IpAddr);
+
+/// Logs and counts every request. The query string stays out of the log, because that's where
+/// people paste tokens.
+pub async fn log_request(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let address = client_address(&request, &state.trusted_proxies);
+    request.extensions_mut().insert(ClientAddress(address));
+
+    let id = Uuid::new_v4().to_string();
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let span = info_span!("request", %id, %address, %method, path = request.uri().path());
+
+    let start = Instant::now();
+    let mut response = next.run(request).instrument(span.clone()).await;
+    let took = start.elapsed();
+
+    let status = response.status();
+    state.metrics.record(
+        &method,
+        route.as_ref().map(MatchedPath::as_str),
+        status,
+        took,
+    );
+    span.in_scope(|| {
+        let (status, ms) = (status.as_u16(), took.as_millis() as u64);
+        if status >= 500 {
+            error!(status, ms, "answered");
+        } else {
+            info!(status, ms, "answered");
+        }
+    });
+
+    if let Ok(id) = HeaderValue::from_str(&id) {
+        response.headers_mut().insert(X_REQUEST_ID, id);
     }
+    if let Ok(ms) = HeaderValue::from_str(&format!("{}ms", took.as_millis())) {
+        response.headers_mut().insert(X_RESPONSE_TIME, ms);
+    }
+    response
 }
 
-pub async fn log_request(
-    req: Request<Body>,
-    next: Next,
-) -> Result<Response, std::convert::Infallible> {
-    let config = LoggingConfig::default();
-    log_request_with_config(config)(req, next).await
+/// Anyone can send X-Forwarded-For, so it is only believed from a proxy in the config. Each proxy
+/// adds the address it heard from at the end, which is why this walks backwards.
+fn client_address(request: &Request, trusted_proxies: &[IpAddr]) -> IpAddr {
+    let mut client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |ConnectInfo(peer)| {
+            peer.ip().to_canonical()
+        });
+
+    let forwarded: Vec<&str> = request
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|value| value.to_str().unwrap_or("").split(','))
+        .collect();
+    for address in forwarded.iter().rev() {
+        match address.trim().parse::<IpAddr>() {
+            Ok(address) if trusted_proxies.contains(&client) => client = address.to_canonical(),
+            _ => break,
+        }
+    }
+    client
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn address(peer: &str, forwarded: &str, trusted: &[&str]) -> String {
+        let mut request = Request::builder()
+            .header("x-forwarded-for", forwarded)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 5000)));
+        let trusted: Vec<IpAddr> = trusted.iter().map(|proxy| proxy.parse().unwrap()).collect();
+        client_address(&request, &trusted).to_string()
+    }
+
+    #[test]
+    fn a_forwarded_address_counts_only_from_a_trusted_proxy() {
+        assert_eq!(address("192.0.2.1", "203.0.113.9", &[]), "192.0.2.1");
+        assert_eq!(
+            address("192.0.2.1", "203.0.113.9", &["10.0.0.1"]),
+            "192.0.2.1"
+        );
+        assert_eq!(
+            address("10.0.0.1", "203.0.113.9", &["10.0.0.1"]),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            address("::ffff:10.0.0.1", "203.0.113.9", &["10.0.0.1"]),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn an_address_the_client_made_up_is_not_the_one_used() {
+        assert_eq!(
+            address("10.0.0.1", "1.1.1.1, 203.0.113.9", &["10.0.0.1"]),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            address(
+                "10.0.0.1",
+                "1.1.1.1, 203.0.113.9, 10.0.0.2",
+                &["10.0.0.1", "10.0.0.2"]
+            ),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            address("10.0.0.1", "1.1.1.1, nonsense", &["10.0.0.1"]),
+            "10.0.0.1"
+        );
+    }
 }
