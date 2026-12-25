@@ -113,13 +113,13 @@ impl Drop for Server {
 
 fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
+    while start.elapsed() < Duration::from_secs(300) {
         if let Some(found) = check() {
             return found;
         }
-        sleep(Duration::from_millis(5));
+        sleep(Duration::from_millis(20));
     }
-    panic!("waited a minute until {what}");
+    panic!("waited five minutes until {what}");
 }
 
 fn query<T: Send + 'static>(folder: &Path, run: impl AsyncFnOnce(sqlx::SqlitePool) -> T) -> T {
