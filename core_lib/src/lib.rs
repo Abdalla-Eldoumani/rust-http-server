@@ -1,299 +1,185 @@
-//! Core library containing business logic and route handlers for the HTTP server.
+//! Everything the server does. The `http_server` crate only reads the arguments and starts it.
 
 pub mod auth;
 pub mod cache;
 pub mod config;
 pub mod database;
 pub mod error;
+pub mod export;
 pub mod extractors;
 pub mod files;
 pub mod handlers;
 pub mod health;
 pub mod jobs;
+pub mod metrics;
 pub mod middleware;
 pub mod models;
 pub mod monitoring;
 pub mod search;
+pub mod server;
 pub mod services;
-pub mod store;
-pub mod metrics;
+pub mod slots;
 pub mod validation;
 pub mod websocket;
 
-pub use auth::{AuthService, JwtService, UserRepository, UserRepositoryTrait};
-pub use cache::{CacheManager, CacheStats};
 pub use config::AppConfig;
-pub use database::{DatabaseManager, get_database_pool, run_migrations, ItemRepository, MigrationService};
-pub use files::{FileManager, FileRepository, FileValidator, FileManagerConfig};
-pub use health::{HealthChecker, HealthStatus, HealthCheck, ComponentHealth, SystemHealth};
-pub use jobs::{JobQueue, JobRepository, JobRepositoryTrait, Job, JobRequest, JobResponse, JobStatus, JobType, JobPriority, JobListParams, JobListResponse};
-pub use monitoring::{SystemMonitor, SystemMetrics, ResourceUsage, DiskUsage};
-pub use search::{SearchEngine, SearchQuery, SearchResult};
-pub use services::ItemService;
 pub use error::{AppError, Result};
-pub use handlers::routes::create_routes;
 
-pub use middleware::cors::cors_layer_from_config;
-pub use middleware::auth::{AuthUser, optional_jwt_auth_middleware};
-pub use middleware::cache::cache_middleware;
-pub use store::DataStore;
-pub use metrics::MetricsCollector;
-pub use middleware::rate_limit::RateLimiter;
-pub use validation::{ValidationResult, ValidationContext, Validatable, ContextValidatable, SecurityValidator};
-pub use websocket::{WebSocketManager, websocket_handler};
-
-use axum::{
-    middleware as axum_middleware,
-    Router,
-    extract::State,
-    response::Response,
-    http::Request,
-    middleware::Next,
-    body::Body,
+use crate::{
+    auth::{AuthService, JwtService, UserRepository},
+    cache::CacheManager,
+    database::{get_database_pool, run_migrations, ItemRepository},
+    files::{create_private_dir, FileManager, FileRepository},
+    health::HealthChecker,
+    jobs::{JobQueue, JobRepository},
+    metrics::MetricsCollector,
+    middleware::rate_limit::RateLimiter,
+    monitoring::SystemMonitor,
+    search::SearchEngine,
+    services::ItemService,
+    slots::Slots,
+    websocket::{WebSocketManager, WebSocketMessage},
 };
-use std::{net::SocketAddr, sync::Arc};
-use tokio::signal;
+use axum::{
+    extract::DefaultBodyLimit, middleware::from_fn, middleware::from_fn_with_state,
+    response::IntoResponse, Router,
+};
+use std::{future::Future, net::IpAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, time::interval};
+use tower_http::catch_panic::CatchPanicLayer;
 use tracing::info;
+
+const JOB_WORKERS: usize = 2;
+const EXPORTS_PER_ADDRESS: usize = 2;
+const MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub app_name: String,
-    pub version: String,
-    pub store: DataStore,
-    pub db_manager: Option<DatabaseManager>,
     pub item_service: ItemService,
-    pub search_engine: Option<SearchEngine>,
-    pub metrics: MetricsCollector,
+    pub search_engine: SearchEngine,
+    pub auth_service: AuthService,
+    pub file_manager: FileManager,
+    pub job_queue: JobQueue,
+    pub export_slots: Slots,
+    pub websocket_manager: WebSocketManager,
+    pub cache_manager: CacheManager,
     pub rate_limiter: RateLimiter,
-    pub auth_service: Option<AuthService>,
-    pub websocket_manager: Option<WebSocketManager>,
-    pub file_manager: Option<FileManager>,
-    pub job_queue: Option<JobQueue>,
-    pub cache_manager: Option<CacheManager>,
-    pub health_checker: Option<std::sync::Arc<HealthChecker>>,
-    pub system_monitor: Option<std::sync::Arc<SystemMonitor>>,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        let store = DataStore::new();
-        let item_service = ItemService::with_memory_store(store.clone());
-        
-        Self {
-            app_name: "Rust HTTP Server".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            store,
-            db_manager: None,
-            item_service,
-            search_engine: None,
-            metrics: MetricsCollector::new(),
-            rate_limiter: RateLimiter::new(crate::config::RateLimitConfig::default()),
-            auth_service: None,
-            websocket_manager: None,
-            file_manager: None,
-            job_queue: None,
-            cache_manager: None,
-            health_checker: None,
-            system_monitor: None,
-        }
-    }
+    pub metrics: MetricsCollector,
+    pub health_checker: HealthChecker,
+    pub system_monitor: SystemMonitor,
+    pub trusted_proxies: Arc<[IpAddr]>,
 }
 
 impl AppState {
-    pub fn with_database(db_manager: DatabaseManager, item_repository: ItemRepository) -> Self {
-        let store = DataStore::new();
-        let item_service = ItemService::with_database(item_repository, store.clone());
-        let search_engine = SearchEngine::new(db_manager.pool().clone());
-        
-        Self {
-            app_name: "Rust HTTP Server".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            store,
-            db_manager: Some(db_manager),
-            item_service,
-            search_engine: Some(search_engine),
-            metrics: MetricsCollector::new(),
-            rate_limiter: RateLimiter::new(crate::config::RateLimitConfig::default()),
-            auth_service: None,
-            websocket_manager: None,
-            file_manager: None,
-            job_queue: None,
-            cache_manager: None,
-            health_checker: None,
-            system_monitor: None,
-        }
-    }
+    /// Opens the database and brings it up to date. There's nothing to fall back on when that
+    /// fails, so the server doesn't start.
+    pub async fn new(config: &AppConfig, jwt_secret: &str) -> Result<Self> {
+        let jwt = JwtService::new(jwt_secret)?;
+        let pool = get_database_pool(&config.database.url).await?;
+        run_migrations(pool.clone()).await?;
+        create_private_dir(&config.files.upload_dir)?;
+        create_private_dir(&config.files.export_dir)?;
 
-    pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
-        self.rate_limiter = rate_limiter;
-        self
-    }
+        let items = ItemRepository::new(pool.clone());
+        let cache_manager = CacheManager::default();
+        let websocket_manager = WebSocketManager::default();
 
-    pub fn with_auth(mut self, auth_service: AuthService) -> Self {
-        self.auth_service = Some(auth_service);
-        self
-    }
-
-    pub fn with_websocket(mut self, websocket_manager: WebSocketManager) -> Self {
-        self.websocket_manager = Some(websocket_manager);
-        self
-    }
-
-    pub fn with_file_manager(mut self, file_manager: FileManager) -> Self {
-        self.file_manager = Some(file_manager);
-        self
-    }
-
-    pub fn with_job_queue(mut self, job_queue: JobQueue) -> Self {
-        self.job_queue = Some(job_queue);
-        self
-    }
-
-    pub fn with_cache_manager(mut self, cache_manager: CacheManager) -> Self {
-        self.cache_manager = Some(cache_manager);
-        self
-    }
-
-    pub fn with_health_checker(mut self) -> Self {
-        let health_checker = HealthChecker::from_app_state(&self);
-        self.health_checker = Some(std::sync::Arc::new(health_checker));
-        self
-    }
-
-    pub fn with_system_monitor(mut self) -> Self {
-        let system_monitor = SystemMonitor::new();
-        self.system_monitor = Some(std::sync::Arc::new(system_monitor));
-        self
-    }
-
-    pub async fn create_job_queue_with_websocket(&self, job_repository: JobRepository) -> Result<JobQueue> {
-        let websocket_manager = self.websocket_manager.as_ref().map(|ws| Arc::new(ws.clone()));
-        let job_queue = JobQueue::new_with_websocket(job_repository, websocket_manager);
-        Ok(job_queue)
-    }
-
-    pub async fn migrate_to_database_if_needed(&self) -> Result<()> {
-        if let Some(repo) = self.item_service.repository() {
-            let migration_service = MigrationService::new(repo.clone());
-            
-            if migration_service.is_migration_needed(&self.store).await? {
-                info!("Starting automatic migration from in-memory store to database");
-                let result = migration_service.migrate_from_memory_store(&self.store).await?;
-                info!("Migration completed: {} items migrated successfully, {} failed", result.successful_migrations, result.failed_count);
-            }
-        }
-        Ok(())
+        Ok(Self {
+            item_service: ItemService::new(
+                items.clone(),
+                cache_manager.clone(),
+                websocket_manager.clone(),
+            ),
+            search_engine: SearchEngine::new(pool.clone()),
+            auth_service: AuthService::new(UserRepository::new(pool.clone()), jwt)?,
+            file_manager: FileManager::new(
+                FileRepository::new(pool.clone()),
+                websocket_manager.clone(),
+                &config.files,
+            ),
+            job_queue: JobQueue::new(
+                JobRepository::new(pool.clone()),
+                items,
+                websocket_manager.clone(),
+                &config.files.export_dir,
+            ),
+            export_slots: Slots::new(EXPORTS_PER_ADDRESS),
+            websocket_manager,
+            cache_manager,
+            rate_limiter: RateLimiter::new(config.rate_limit.clone()),
+            metrics: MetricsCollector::default(),
+            health_checker: HealthChecker::new(pool, &config.files),
+            system_monitor: SystemMonitor::new()?,
+            trusted_proxies: config.server.trusted_proxies.as_slice().into(),
+        })
     }
 }
 
-pub fn create_app(state: AppState) -> Router {
-    create_app_with_config(state, AppConfig::default())
-}
-
-pub fn create_app_with_config(state: AppState, config: AppConfig) -> Router {
-    let fast_health = Router::new().route("/health/fast", axum::routing::get(handlers::health::handle_fast_health));
-    
-    let mut router = Router::new().merge(create_routes());
-
-    router = router.layer(middleware::cors::cors_layer_from_config(&config.cors));
-
-    router = router.layer(axum_middleware::from_fn_with_state(
-        state.clone(),
-        middleware::auth::optional_jwt_auth_middleware,
-    ));
-
-    router = router.layer(axum_middleware::from_fn_with_state(
-        state.clone(),
-        middleware::cache::cache_middleware,
-    ));
-
-    if config.rate_limit.enable {
-        router = router.layer(axum_middleware::from_fn_with_state(
-            state.rate_limiter.clone(),
+/// A request goes through these layers from the last to the first.
+pub fn create_app(state: AppState, config: &AppConfig) -> Router {
+    let mut app = handlers::routes::create_routes(&state)
+        .layer(CatchPanicLayer::custom(|_| {
+            AppError::Internal("a handler panicked".into()).into_response()
+        }))
+        .layer(from_fn_with_state(
+            state.clone(),
+            middleware::cache::cache_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn(middleware::timeout::timeout_middleware))
+        .layer(from_fn_with_state(
+            state.clone(),
             middleware::rate_limit::rate_limit_middleware,
         ));
+    if !config.cors.allowed_origins.is_empty() {
+        app = app.layer(middleware::cors::cors_layer_from_config(&config.cors));
     }
-
-    router = router.layer(axum_middleware::from_fn_with_state(
-        state.clone(),
-        metrics_middleware,
-    ));
-
-    router = router.layer(axum_middleware::from_fn(validation::middleware::validation_middleware));
-
-    router = router.layer(axum_middleware::from_fn(
-        middleware::request_validation::request_validation_middleware
-    ));
-
-    router = router.layer(axum_middleware::from_fn(
-        middleware::logging::log_request_with_config(config.logging)
-    ));
-
-    router = router.layer(axum_middleware::from_fn(
-        middleware::request_validation::security_headers_middleware
-    ));
-
-    fast_health.merge(router).with_state(state)
+    app.layer(from_fn(middleware::headers::security_headers))
+        .layer(from_fn_with_state(
+            state.clone(),
+            middleware::logging::log_request,
+        ))
+        .with_state(state)
 }
 
-async fn metrics_middleware(
-    State(state): State<AppState>,
-    request: Request<Body>,
-    next: Next,
-) -> std::result::Result<Response, std::convert::Infallible> {
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-    let start = std::time::Instant::now();
-    
-    state.metrics.record_request(&method, &path);
-    
-    let response = next.run(request).await;
-    
-    let duration = start.elapsed();
-    let status = response.status().as_u16();
-    state.metrics.record_response(&path, duration.as_millis(), status);
-    
-    Ok(response)
-}
+pub async fn run_server(
+    state: AppState,
+    config: &AppConfig,
+    listener: TcpListener,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    state.job_queue.start_workers(JOB_WORKERS).await?;
+    tokio::spawn(broadcast_metrics(state.clone()));
+    tokio::spawn(forget_quiet_addresses(state.rate_limiter.clone()));
 
-pub async fn run_server(app: Router, addr: SocketAddr) -> Result<()> {
-    info!("Starting server on {}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    
+    let app = create_app(state.clone(), config);
+    let stop = async {
+        stop.await;
+        state.websocket_manager.disconnect_all().await;
+    };
+    info!("listening on http://{}", listener.local_addr()?);
+    server::serve(listener, app, &config.server, stop).await;
+    info!("stopped");
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
+async fn broadcast_metrics(state: AppState) {
+    let mut every_five_seconds = interval(Duration::from_secs(5));
+    loop {
+        every_five_seconds.tick().await;
+        if state.websocket_manager.connection_count().await > 0 {
+            state
+                .websocket_manager
+                .broadcast(WebSocketMessage::MetricsUpdate(state.metrics.snapshot()))
+                .await;
+        }
+    }
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {
-            info!("Received Ctrl+C, starting graceful shutdown");
-        },
-        _ = terminate => {
-            info!("Received SIGTERM, starting graceful shutdown");
-        },
+async fn forget_quiet_addresses(rate_limiter: RateLimiter) {
+    let mut every_minute = interval(Duration::from_secs(60));
+    loop {
+        every_minute.tick().await;
+        rate_limiter.cleanup_expired();
     }
 }
