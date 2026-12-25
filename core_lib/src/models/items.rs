@@ -1,276 +1,94 @@
-//! Item-related models with validation
+use crate::error::{AppError, Result};
+use crate::validation::check_text;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
 
-use crate::validation::{ValidationResult, ValidationContext, ContextValidatable, Validatable};
-use serde::{Deserialize, Serialize};
-use validator::Validate;
-use chrono::{DateTime, Utc};
-use uuid::Uuid;
-
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-pub struct CreateItemRequest {
-    #[validate(length(min = 1, max = 255, message = "Name must be between 1 and 255 characters"))]
-    pub name: String,
-
-    #[validate(length(max = 2000, message = "Description must not exceed 2000 characters"))]
-    pub description: Option<String>,
-
-    #[validate(length(max = 50, message = "Too many tags"))]
-    pub tags: Option<Vec<String>>,
-
-    pub metadata: Option<serde_json::Value>,
-}
-
-impl ContextValidatable for CreateItemRequest {
-    fn validate_with_context(&self, _context: &ValidationContext) -> ValidationResult {
-        let mut result = self.validate_comprehensive();
-        
-        if let Some(tags) = &self.tags {
-            for (i, tag) in tags.iter().enumerate() {
-                if tag.is_empty() {
-                    result.add_error(&format!("tags[{}]", i), "Tag cannot be empty");
-                }
-
-                if tag.len() > 50 {
-                    result.add_error(&format!("tags[{}]", i), "Tag must not exceed 50 characters");
-                }
-
-                if let Err(_) = crate::validation::rules::validate_no_sql_injection(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
-
-                if let Err(_) = crate::validation::rules::validate_no_xss(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
-            }
-        }
-
-        if let Some(metadata) = &self.metadata {
-            match serde_json::to_string(metadata) {
-                Ok(serialized) => {
-                    if serialized.len() > 10000 {
-                        result.add_error("metadata", "Metadata is too large (max 10KB)");
-                    }
-                }
-                Err(_) => {
-                    result.add_error("metadata", "Invalid metadata format");
-                }
-            }
-
-            let metadata_str = metadata.to_string();
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(&metadata_str) {
-                result.add_error("metadata", "Metadata contains potentially dangerous content");
-            }
-            if let Err(_) = crate::validation::rules::validate_no_xss(&metadata_str) {
-                result.add_error("metadata", "Metadata contains potentially dangerous content");
-            }
-        }
-
-        if let Err(_) = crate::validation::rules::validate_no_sql_injection(&self.name) {
-            result.add_error("name", "Name contains invalid characters");
-        }
-        if let Err(_) = crate::validation::rules::validate_no_xss(&self.name) {
-            result.add_error("name", "Name contains invalid characters");
-        }
-
-        if let Some(desc) = &self.description {
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(desc) {
-                result.add_error("description", "Description contains invalid characters");
-            }
-            if let Err(_) = crate::validation::rules::validate_no_xss(desc) {
-                result.add_error("description", "Description contains invalid characters");
-            }
-        }
-        
-        result
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-pub struct UpdateItemRequest {
-    #[validate(length(min = 1, max = 255, message = "Name must be between 1 and 255 characters"))]
-    pub name: Option<String>,
-
-    #[validate(length(max = 2000, message = "Description must not exceed 2000 characters"))]
-    pub description: Option<String>,
-
-    #[validate(length(max = 50, message = "Too many tags"))]
-    pub tags: Option<Vec<String>>,
-
-    pub metadata: Option<serde_json::Value>,
-}
-
-impl ContextValidatable for UpdateItemRequest {
-    fn validate_with_context(&self, _context: &ValidationContext) -> ValidationResult {
-        let mut result = self.validate_comprehensive();
-        
-        if let Some(name) = &self.name {
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(name) {
-                result.add_error("name", "Name contains invalid characters");
-            }
-            if let Err(_) = crate::validation::rules::validate_no_xss(name) {
-                result.add_error("name", "Name contains invalid characters");
-            }
-        }
-
-        if let Some(desc) = &self.description {
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(desc) {
-                result.add_error("description", "Description contains invalid characters");
-            }
-            if let Err(_) = crate::validation::rules::validate_no_xss(desc) {
-                result.add_error("description", "Description contains invalid characters");
-            }
-        }
-
-        if let Some(tags) = &self.tags {
-            for (i, tag) in tags.iter().enumerate() {
-                if tag.is_empty() {
-                    result.add_error(&format!("tags[{}]", i), "Tag cannot be empty");
-                }
-                if tag.len() > 50 {
-                    result.add_error(&format!("tags[{}]", i), "Tag must not exceed 50 characters");
-                }
-                if let Err(_) = crate::validation::rules::validate_no_sql_injection(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
-                if let Err(_) = crate::validation::rules::validate_no_xss(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
-            }
-        }
-
-        if let Some(metadata) = &self.metadata {
-            match serde_json::to_string(metadata) {
-                Ok(serialized) => {
-                    if serialized.len() > 10000 {
-                        result.add_error("metadata", "Metadata is too large (max 10KB)");
-                    }
-                }
-                Err(_) => {
-                    result.add_error("metadata", "Invalid metadata format");
-                }
-            }
-
-            let metadata_str = metadata.to_string();
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(&metadata_str) {
-                result.add_error("metadata", "Metadata contains potentially dangerous content");
-            }
-            if let Err(_) = crate::validation::rules::validate_no_xss(&metadata_str) {
-                result.add_error("metadata", "Metadata contains potentially dangerous content");
-            }
-        }
-        
-        result
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ItemResponse {
-    pub id: u64,
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Item {
+    pub id: i64,
     pub name: String,
     pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    #[sqlx(json)]
     pub tags: Vec<String>,
-    pub metadata: Option<serde_json::Value>,
-    pub created_by: Option<u64>,
-    pub file_attachments: Vec<Uuid>,
+    #[sqlx(json)]
+    pub metadata: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-pub struct ItemListQuery {
-    #[validate(range(min = 1, max = 1000, message = "Page size must be between 1 and 1000"))]
-    pub page_size: Option<u32>,
-
-    #[validate(range(min = 1, message = "Page number must be at least 1"))]
-    pub page: Option<u32>,
-
-    #[validate(length(max = 100, message = "Sort field name is too long"))]
-    pub sort_by: Option<String>,
-
-    pub sort_order: Option<String>,
-
-    #[validate(length(max = 20, message = "Too many tags in filter"))]
+/// The body of POST and PUT. A field that isn't listed here is ignored, so a client can't set
+/// an id or an owner.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewItem {
+    pub name: String,
+    pub description: Option<String>,
     pub tags: Option<Vec<String>>,
-
-    #[validate(length(max = 500, message = "Search query is too long"))]
-    pub search: Option<String>,
-    pub include_files: Option<bool>,
+    pub metadata: Option<Map<String, Value>>,
 }
 
-impl ContextValidatable for ItemListQuery {
-    fn validate_with_context(&self, _context: &ValidationContext) -> ValidationResult {
-        let mut result = self.validate_comprehensive();
-        
-        if let Some(order) = &self.sort_order {
-            if !["asc", "desc"].contains(&order.to_lowercase().as_str()) {
-                result.add_error("sort_order", "Sort order must be 'asc' or 'desc'");
-            }
-        }
+/// The body of PATCH. A field that is missing keeps its value.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ItemChanges {
+    pub name: Option<String>,
+    #[serde(deserialize_with = "present")]
+    pub description: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
+    #[serde(deserialize_with = "present")]
+    pub metadata: Option<Option<Map<String, Value>>>,
+}
 
-        if let Some(tags) = &self.tags {
-            for (i, tag) in tags.iter().enumerate() {
-                if tag.is_empty() {
-                    result.add_error(&format!("tags[{}]", i), "Tag cannot be empty");
-                }
-                if tag.len() > 50 {
-                    result.add_error(&format!("tags[{}]", i), "Tag is too long");
-                }
-                if let Err(_) = crate::validation::rules::validate_no_sql_injection(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
-            }
-        }
+/// Tells `null`, which clears the field, from a field that was left out.
+fn present<'de, T, D>(value: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::deserialize(value).map(Some)
+}
 
-        if let Some(search) = &self.search {
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(search) {
-                result.add_error("search", "Search query contains invalid characters");
-            }
+impl From<NewItem> for ItemChanges {
+    fn from(item: NewItem) -> Self {
+        Self {
+            name: Some(item.name),
+            description: Some(item.description),
+            tags: Some(item.tags.unwrap_or_default()),
+            metadata: Some(item.metadata),
         }
-        
-        result
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-pub struct ItemExportQuery {
-    #[validate(length(max = 10, message = "Format string is too long"))]
-    pub format: Option<String>,
-
-    #[validate(length(max = 20, message = "Too many tags in filter"))]
-    pub tags: Option<Vec<String>>,
-
-    #[validate(length(max = 500, message = "Search query is too long"))]
-    pub search: Option<String>,
-}
-
-impl ContextValidatable for ItemExportQuery {
-    fn validate_with_context(&self, _context: &ValidationContext) -> ValidationResult {
-        let mut result = self.validate_comprehensive();
-        
-        if let Some(format) = &self.format {
-            let allowed_formats = ["json", "csv", "yaml"];
-            if !allowed_formats.contains(&format.to_lowercase().as_str()) {
-                result.add_error("format", "Format must be one of: json, csv, yaml");
-            }
+impl ItemChanges {
+    pub fn check(&self) -> Result<()> {
+        if *self == Self::default() {
+            return Err(AppError::BadRequest("There's nothing to change".into()));
         }
-
+        if let Some(name) = &self.name {
+            check_text("name", name, 1..=255)?;
+        }
+        if let Some(Some(description)) = &self.description {
+            check_text("description", description, 0..=2000)?;
+        }
         if let Some(tags) = &self.tags {
-            for (i, tag) in tags.iter().enumerate() {
-                if tag.is_empty() {
-                    result.add_error(&format!("tags[{}]", i), "Tag cannot be empty");
-                }
-                if let Err(_) = crate::validation::rules::validate_no_sql_injection(tag) {
-                    result.add_error(&format!("tags[{}]", i), "Tag contains invalid characters");
-                }
+            if tags.len() > 50 {
+                return Err(AppError::BadRequest(
+                    "An item can have 50 tags at most".into(),
+                ));
+            }
+            for tag in tags {
+                check_text("A tag", tag, 1..=50)?;
             }
         }
-
-        if let Some(search) = &self.search {
-            if let Err(_) = crate::validation::rules::validate_no_sql_injection(search) {
-                result.add_error("search", "Search query contains invalid characters");
+        if let Some(Some(metadata)) = &self.metadata {
+            if serde_json::to_string(metadata)?.len() > 10_000 {
+                return Err(AppError::BadRequest(
+                    "metadata is limited to 10,000 bytes".into(),
+                ));
             }
         }
-        
-        result
+        Ok(())
     }
 }
