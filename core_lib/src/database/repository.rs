@@ -167,9 +167,11 @@ impl ItemRepository {
         .bind(&tags_json)
         .bind(&metadata_json)
         .bind(input.created_by)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        // fetch_one returns the row before SQLite commits it; fetch_all waits for the commit.
+        .fetch_all(&self.pool)
+        .await?
+        .pop()
+        .ok_or(sqlx::Error::RowNotFound)?;
 
         let db_item = DbItem {
             id: row.try_get("id").unwrap_or(0),
@@ -262,9 +264,11 @@ impl Repository<Item> for ItemRepository {
         .bind(&tags_json)
         .bind(&metadata_json)
         .bind(id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        // fetch_one returns the row before SQLite commits it; fetch_all waits for the commit.
+        .fetch_all(&self.pool)
+        .await?
+        .pop()
+        .ok_or(sqlx::Error::RowNotFound)?;
 
         let db_item = DbItem {
             id: row.try_get("id").unwrap_or(0),
@@ -647,7 +651,7 @@ mod tests {
     use crate::database::{get_database_pool, run_migrations};
 
     async fn setup_test_db() -> SqlitePool {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = std::mem::ManuallyDrop::new(NamedTempFile::new().unwrap());
         let database_url = format!("sqlite:{}", temp_file.path().display());
         
         let pool = get_database_pool(&database_url).await.unwrap();
