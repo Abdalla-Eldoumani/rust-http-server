@@ -6,7 +6,7 @@ use tempfile::NamedTempFile;
 use std::env;
 
 async fn setup_auth_service() -> AuthService {
-    let temp_file = NamedTempFile::new().unwrap();
+    let temp_file = std::mem::ManuallyDrop::new(NamedTempFile::new().unwrap());
     let database_url = format!("sqlite:{}", temp_file.path().display());
     
     let pool = get_database_pool(&database_url).await.unwrap();
